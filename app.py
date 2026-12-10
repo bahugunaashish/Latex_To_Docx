@@ -99,6 +99,35 @@ def clemson_front_page(data, source):
     return result.getvalue()
 
 
+def clemson_caption_lists(data):
+    """Add editable caption lists in the order used by the Clemson template."""
+    doc = Document(io.BytesIO(data))
+    paragraphs = list(doc.paragraphs)
+    tables = [p.text.strip() for p in paragraphs if p.style.name == 'Table Caption' and p.text.strip()]
+    figures = [p.text.strip() for p in paragraphs if p.style.name == 'Image Caption' and p.text.strip()]
+    headings = [p for p in paragraphs if p.style.name == 'Heading 1']
+    def find_heading(name):
+        return next((p for p in headings if p.text.strip().lower() == name.lower()), None)
+    def insert_list(title, items, anchor):
+        if not items or anchor is None:
+            return
+        heading = anchor.insert_paragraph_before(title, style=anchor.style)
+        heading.paragraph_format.page_break_before = True
+        for caption in items:
+            entry = anchor.insert_paragraph_before(caption)
+            entry.paragraph_format.space_after = Pt(6)
+        anchor.paragraph_format.page_break_before = True
+    # List of tables precedes abbreviations; list of figures follows symbols.
+    intro = next((p for p in headings if p.text.strip().lower() == 'introduction'), None)
+    abbreviations = find_heading('List of Abbreviations')
+    symbols = find_heading('List of Symbols')
+    insert_list('List of Tables', tables, abbreviations or symbols or intro)
+    insert_list('List of Figures', figures, intro)
+    output = io.BytesIO()
+    doc.save(output)
+    return output.getvalue()
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -156,6 +185,7 @@ def convert(name, data, main_path='', citeproc=True):
         converted = output.read_bytes()
         if is_clemson:
             converted = clemson_front_page(converted, original_source)
+            converted = clemson_caption_lists(converted)
         return converted, result.stderr.strip()
 
 
