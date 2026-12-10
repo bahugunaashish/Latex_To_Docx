@@ -58,6 +58,8 @@ def convert(name, data, main_path='', citeproc=True):
             raise ValueError('Conversion timed out after 90 seconds.') from exc
         if result.returncode:
             raise ValueError('Conversion failed: ' + (result.stderr.strip() or 'Check the LaTeX source.')[:3000])
+        if re.search(r'Could not load include file', result.stderr, re.IGNORECASE):
+            raise ValueError('A referenced section file is missing. Upload the complete LaTeX project as a ZIP, including all files used by input and include. Pandoc reported: ' + result.stderr.strip()[:2000])
         return output.read_bytes(), result.stderr.strip()
 
 
