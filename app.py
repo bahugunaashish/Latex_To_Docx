@@ -12,6 +12,41 @@ MAX_UPLOAD = 50 * 1024 * 1024
 MAX_EXPANDED = 200 * 1024 * 1024
 
 
+
+def normalize_clemson(source):
+    """Expand Clemson's file and table-of-contents wrappers for Pandoc."""
+    # Ignore commented-out commands, but preserve escaped percent signs.
+    source = re.sub(r'(?<!\\)%[^\n]*', '', source)
+    source = re.sub(r'\\inputfile\s*\{([^{}]+)\}', r'\\input{\1}', source)
+    command = re.compile(r'\\addtotoc\s*\{')
+    def group(text, pos):
+        if pos >= len(text) or text[pos] != '{':
+            return None
+        depth = 1
+        for i in range(pos + 1, len(text)):
+            if text[i] == '{' and (i == 0 or text[i-1] != '\\'): depth += 1
+            elif text[i] == '}' and (i == 0 or text[i-1] != '\\'):
+                depth -= 1
+                if depth == 0: return text[pos+1:i], i+1
+        return None
+    pos = 0
+    while True:
+        match = command.search(source, pos)
+        if not match: break
+        first = group(source, match.end()-1)
+        if not first: break
+        second_start = first[1]
+        while second_start < len(source) and source[second_start].isspace(): second_start += 1
+        second = group(source, second_start)
+        if not second:
+            pos = first[1]
+            continue
+        replacement = second[0]
+        source = source[:match.start()] + replacement + source[second[1]:]
+        pos = match.start() + len(replacement)
+    return source
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -48,6 +83,10 @@ def convert(name, data, main_path='', citeproc=True):
                     raise ValueError('Could not identify one main .tex file. Enter its path inside the ZIP.')
         else:
             raise ValueError('Upload a .tex or .zip file.')
+        # ClemsonThesis defines these wrappers in its class; Pandoc does not load classes.
+        if re.search(r'\\documentclass(?:\[[^]]*\])?\s*\{ClemsonThesis\}', main.read_text(encoding='utf-8', errors='replace')):
+            for tex_file in root.rglob('*.tex'):
+                tex_file.write_text(normalize_clemson(tex_file.read_text(encoding='utf-8', errors='replace')), encoding='utf-8')
         output = root / 'output.docx'
         cmd = ['pandoc', str(main), '-f', 'latex', '-t', 'docx', '-o', str(output), '--resource-path', f'{main.parent}:{root}']
         if citeproc:

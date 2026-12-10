@@ -1,1 +1,2 @@
 pandoc
+librsvg2-bin
