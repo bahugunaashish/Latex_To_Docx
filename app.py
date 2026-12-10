@@ -66,16 +66,54 @@ def convert(name, data, main_path='', citeproc=True):
 st.set_page_config(page_title='LaTeX to Word', page_icon='📄', layout='centered')
 st.title('LaTeX to Word')
 st.write('Convert a LaTeX manuscript into an editable Word document.')
-st.info('Upload a .tex file, or a ZIP containing your main file, figures, bibliography and included files. Keep their relative paths unchanged.')
-upload = st.file_uploader('Choose your LaTeX file or project ZIP', type=['tex', 'zip'])
-main_path = st.text_input('Main .tex file path inside ZIP (optional)', placeholder='e.g. manuscript/main.tex', help='Required if the ZIP contains more than one possible main file.')
+st.info('For a thesis, upload the complete project as a ZIP to preserve chapter folders, figures and references. You can also select multiple files if they are all in the same folder.')
+uploads = st.file_uploader('Choose a project ZIP or LaTeX files', type=['tex', 'zip', 'bib', 'png', 'jpg', 'jpeg', 'pdf', 'svg', 'eps', 'csl'], accept_multiple_files=True)
+main_path = ''
+if uploads:
+    zip_files = [f for f in uploads if f.name.lower().endswith('.zip')]
+    if zip_files and len(uploads) != 1:
+        st.error('Upload one ZIP by itself, or select individual project files without a ZIP.')
+    elif zip_files:
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_files[0].getvalue())) as archive:
+                tex_files = sorted(n for n in archive.namelist() if n.lower().endswith('.tex') and not n.startswith('__MACOSX/'))
+            if tex_files:
+                main_path = st.selectbox('Main thesis file', ['Automatic detection'] + tex_files, help='Choose the file containing the document class and chapter includes.')
+                if main_path == 'Automatic detection':
+                    main_path = ''
+            else:
+                st.error('The ZIP does not contain any .tex files.')
+        except zipfile.BadZipFile:
+            st.error('The ZIP file is invalid.')
+    else:
+        tex_files = [f.name for f in uploads if f.name.lower().endswith('.tex')]
+        if tex_files:
+            main_path = st.selectbox('Main thesis file', tex_files, help='Choose the file containing the document class and chapter includes.')
+        else:
+            st.error('Include at least one .tex file.')
 citations = st.checkbox('Process citations and bibliography', value=True)
-if st.button('Convert to DOCX', type='primary', disabled=upload is None):
+if st.button('Convert to DOCX', type='primary', disabled=not uploads):
     try:
+        if len(uploads) == 1 and uploads[0].name.lower().endswith('.zip'):
+            name, source = uploads[0].name, uploads[0].getvalue()
+        else:
+            if any(f.name.lower().endswith('.zip') for f in uploads):
+                raise ValueError('Upload a ZIP by itself.')
+            names = [f.name for f in uploads]
+            if len(names) != len(set(names)):
+                raise ValueError('Two files have the same name. Upload the project as a ZIP to preserve folders.')
+            if not main_path:
+                raise ValueError('Select the main .tex file.')
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                for f in uploads:
+                    archive.writestr(f.name, f.getvalue())
+            name, source = 'project.zip', buffer.getvalue()
         with st.spinner('Converting your document...'):
-            data, notes = convert(upload.name, upload.getvalue(), main_path, citations)
+            data, notes = convert(name, source, main_path, citations)
         st.success('Conversion complete. Download your Word document below.')
-        st.download_button('Download Word document', data=data, file_name=Path(upload.name).stem + '.docx', mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+        output_name = Path(main_path or uploads[0].name).stem + '.docx'
+        st.download_button('Download Word document', data=data, file_name=output_name, mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
         if notes:
             with st.expander('Conversion notes', expanded=True):
                 st.code(notes)
