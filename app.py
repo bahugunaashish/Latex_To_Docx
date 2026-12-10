@@ -7,6 +7,9 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 import streamlit as st
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt
 
 MAX_UPLOAD = 50 * 1024 * 1024
 MAX_EXPANDED = 200 * 1024 * 1024
@@ -47,6 +50,55 @@ def normalize_clemson(source):
     return source
 
 
+
+def clemson_front_page(data, source):
+    """Recreate the class-generated title page as editable Word paragraphs."""
+    clean = re.sub(r'(?<!\\)%[^\n]*', '', source)
+    def field(name):
+        match = re.search(r'\\' + name + r'\s*\{([^{}]*)\}', clean)
+        return match.group(1).strip() if match else ''
+    title, author = field('title'), field('author')
+    if not title or not author:
+        return data
+    doc = Document(io.BytesIO(data))
+    originals = list(doc.paragraphs)
+    if not originals:
+        return data
+    anchor = originals[0]
+    rows = [title, '', 'A ' + field('documentType'), 'Presented to',
+            'the Graduate School of', 'Clemson University', '',
+            'In Partial Fulfillment', 'of the Requirements for the Degree',
+            field('degree'), field('major'), '', 'by', author,
+            ' '.join(x for x in (field('graduationMonth'), field('graduationYear')) if x),
+            '', 'Accepted by:']
+    chair = field('committeeChair')
+    if chair: rows.append(chair + ', Committee Chair')
+    for word in ('One', 'Two', 'Three', 'Four', 'Five', 'Six'):
+        member = field('committeeMember' + word)
+        if member: rows.append(member)
+    for index, line in enumerate(rows):
+        p = anchor.insert_paragraph_before()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.space_after = Pt(2)
+        run = p.add_run(line)
+        run.font.size = Pt(12)
+        if index == 0:
+            run.bold = True
+            p.paragraph_format.space_before = Pt(30)
+            p.paragraph_format.space_after = Pt(14)
+    page_break = anchor.insert_paragraph_before()
+    page_break.add_run().add_break(__import__('docx').enum.text.WD_BREAK.PAGE)
+    # Remove the metadata title and author Pandoc created, preserving body paragraphs.
+    for p in originals:
+        if p.style.name in ('Title', 'Subtitle', 'Author', 'Date'):
+            p._element.getparent().remove(p._element)
+        else:
+            break
+    result = io.BytesIO()
+    doc.save(result)
+    return result.getvalue()
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -83,6 +135,8 @@ def convert(name, data, main_path='', citeproc=True):
                     raise ValueError('Could not identify one main .tex file. Enter its path inside the ZIP.')
         else:
             raise ValueError('Upload a .tex or .zip file.')
+        original_source = main.read_text(encoding='utf-8', errors='replace')
+        is_clemson = bool(re.search(r'\\documentclass(?:\[[^]]*\])?\s*\{ClemsonThesis\}', original_source))
         # ClemsonThesis defines these wrappers in its class; Pandoc does not load classes.
         if re.search(r'\\documentclass(?:\[[^]]*\])?\s*\{ClemsonThesis\}', main.read_text(encoding='utf-8', errors='replace')):
             for tex_file in root.rglob('*.tex'):
@@ -99,7 +153,10 @@ def convert(name, data, main_path='', citeproc=True):
             raise ValueError('Conversion failed: ' + (result.stderr.strip() or 'Check the LaTeX source.')[:3000])
         if re.search(r'Could not load include file', result.stderr, re.IGNORECASE):
             raise ValueError('A referenced section file is missing. Upload the complete LaTeX project as a ZIP, including all files used by input and include. Pandoc reported: ' + result.stderr.strip()[:2000])
-        return output.read_bytes(), result.stderr.strip()
+        converted = output.read_bytes()
+        if is_clemson:
+            converted = clemson_front_page(converted, original_source)
+        return converted, result.stderr.strip()
 
 
 st.set_page_config(page_title='LaTeX to Word', page_icon='📄', layout='centered')
