@@ -22,3 +22,7 @@ Deploy this repository on Streamlit Community Cloud with `app.py` as the main fi
 Pandoc does not run LaTeX and cannot reproduce all packages, custom macros, citation styles, complex tables, figures, cross-references, or page layouts. Check the conversion notes and review the output. References require a supported bibliography and citations in the source. ZIP uploads are limited to 50 MB compressed, 200 MB expanded, and 2,000 entries. Conversion times out after 90 seconds.
 
 Uploads are processed on the server hosting the app; temporary project files are removed after conversion. If hosted online, files are sent to that server. This application is designed for trusted uploads and is not hardened for use as an unrestricted public service. Avoid uploading confidential material to third-party hosting without assessing its privacy practices.
+
+## Word to LaTeX and PDF
+
+Select **Word → LaTeX + PDF**, upload a `.docx` file, and download the generated LaTeX project ZIP and PDF. The ZIP includes extracted images. Use the standalone `.tex` download together with the assets from the ZIP. Pandoc and XeLaTeX are required; on Debian/Ubuntu install `pandoc texlive-xetex texlive-latex-extra texlive-fonts-recommended lmodern`. The Streamlit Cloud packages file installs these dependencies. PDF compilation requires a working XeLaTeX installation. The LaTeX ZIP remains available if PDF compilation fails. Check the result carefully: layout, Word fields, citations, equations, images, and tracked changes may not be reproduced exactly.

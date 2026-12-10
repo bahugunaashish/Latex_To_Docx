@@ -1,2 +1,6 @@
 pandoc
 librsvg2-bin
+texlive-xetex
+texlive-latex-extra
+texlive-fonts-recommended
+lmodern

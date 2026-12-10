@@ -231,62 +231,139 @@ def convert(name, data, main_path='', citeproc=True):
         return converted, result.stderr.strip()
 
 
-st.set_page_config(page_title='LaTeX to Word', page_icon='📄', layout='centered')
-st.title('LaTeX to Word')
-st.write('Convert a LaTeX manuscript into an editable Word document.')
-st.info('For a thesis, upload the complete project as a ZIP to preserve chapter folders, figures and references. You can also select multiple files if they are all in the same folder.')
-uploads = st.file_uploader('Choose a project ZIP or LaTeX files', type=['tex', 'zip', 'bib', 'png', 'jpg', 'jpeg', 'pdf', 'svg', 'eps', 'csl'], accept_multiple_files=True)
-main_path = ''
-if uploads:
-    zip_files = [f for f in uploads if f.name.lower().endswith('.zip')]
-    if zip_files and len(uploads) != 1:
-        st.error('Upload one ZIP by itself, or select individual project files without a ZIP.')
-    elif zip_files:
+
+def convert_word_to_latex(name, data):
+    if len(data) > MAX_UPLOAD:
+        raise ValueError('The upload must be no larger than 50 MB.')
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise ValueError('Please upload a valid .docx file.')
+    if not shutil.which('pandoc') or not shutil.which('xelatex'):
+        raise ValueError('Pandoc and XeLaTeX must be installed on the server.')
+    with zipfile.ZipFile(io.BytesIO(data)) as document:
+        if len(document.infolist()) > 5000 or sum(i.file_size for i in document.infolist()) > MAX_EXPANDED:
+            raise ValueError('The document exceeds 5,000 files or 200 MB uncompressed.')
+        if 'word/document.xml' not in document.namelist():
+            raise ValueError('This does not appear to be a Word document.')
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / 'input.docx').write_bytes(data)
+        cmd = ['pandoc', 'input.docx', '--from=docx', '--to=latex', '--standalone', '--extract-media=assets', '--output=manuscript.tex']
         try:
-            with zipfile.ZipFile(io.BytesIO(zip_files[0].getvalue())) as archive:
-                tex_files = sorted(n for n in archive.namelist() if n.lower().endswith('.tex') and not n.startswith('__MACOSX/'))
+            p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError('DOCX conversion timed out after 90 seconds.') from exc
+        if p.returncode:
+            raise ValueError('Could not convert the Word file: ' + (p.stderr or 'Unknown error')[-4000:])
+        latex = (root / 'manuscript.tex').read_bytes()
+        warnings = p.stderr.strip()
+        error = ''
+        pdf = None
+        try:
+            pdf_cmd = ['xelatex', '-no-shell-escape', '-interaction=nonstopmode', '-halt-on-error', 'manuscript.tex']
+            for _ in range(2):
+                result = subprocess.run(pdf_cmd, cwd=root, capture_output=True, text=True, timeout=120)
+                if result.returncode:
+                    error = 'PDF compilation failed. ' + (result.stdout or result.stderr)[-4500:]
+                    break
+            if not error and (root / 'manuscript.pdf').exists():
+                pdf = (root / 'manuscript.pdf').read_bytes()
+        except subprocess.TimeoutExpired:
+            error = 'PDF compilation timed out after 120 seconds.'
+        package = io.BytesIO()
+        with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('manuscript.tex', latex)
+            assets = root / 'assets'
+            if assets.exists():
+                for path in assets.rglob('*'):
+                    if path.is_file(): archive.write(path, path.relative_to(root).as_posix())
+        return latex, package.getvalue(), pdf, warnings, error
+
+st.set_page_config(page_title='LaTeX to Word', page_icon='📄', layout='centered')
+st.title('Document converter')
+mode = st.radio('Choose a conversion', ['LaTeX → Word', 'Word → LaTeX + PDF'], horizontal=True)
+if mode == 'LaTeX → Word':
+    st.title('LaTeX to Word')
+    st.write('Convert a LaTeX manuscript into an editable Word document.')
+    st.info('For a thesis, upload the complete project as a ZIP to preserve chapter folders, figures and references. You can also select multiple files if they are all in the same folder.')
+    uploads = st.file_uploader('Choose a project ZIP or LaTeX files', type=['tex', 'zip', 'bib', 'png', 'jpg', 'jpeg', 'pdf', 'svg', 'eps', 'csl'], accept_multiple_files=True)
+    main_path = ''
+    if uploads:
+        zip_files = [f for f in uploads if f.name.lower().endswith('.zip')]
+        if zip_files and len(uploads) != 1:
+            st.error('Upload one ZIP by itself, or select individual project files without a ZIP.')
+        elif zip_files:
+            try:
+                with zipfile.ZipFile(io.BytesIO(zip_files[0].getvalue())) as archive:
+                    tex_files = sorted(n for n in archive.namelist() if n.lower().endswith('.tex') and not n.startswith('__MACOSX/'))
+                if tex_files:
+                    main_path = st.selectbox('Main thesis file', ['Automatic detection'] + tex_files, help='Choose the file containing the document class and chapter includes.')
+                    if main_path == 'Automatic detection':
+                        main_path = ''
+                else:
+                    st.error('The ZIP does not contain any .tex files.')
+            except zipfile.BadZipFile:
+                st.error('The ZIP file is invalid.')
+        else:
+            tex_files = [f.name for f in uploads if f.name.lower().endswith('.tex')]
             if tex_files:
-                main_path = st.selectbox('Main thesis file', ['Automatic detection'] + tex_files, help='Choose the file containing the document class and chapter includes.')
-                if main_path == 'Automatic detection':
-                    main_path = ''
+                main_path = st.selectbox('Main thesis file', tex_files, help='Choose the file containing the document class and chapter includes.')
             else:
-                st.error('The ZIP does not contain any .tex files.')
-        except zipfile.BadZipFile:
-            st.error('The ZIP file is invalid.')
-    else:
-        tex_files = [f.name for f in uploads if f.name.lower().endswith('.tex')]
-        if tex_files:
-            main_path = st.selectbox('Main thesis file', tex_files, help='Choose the file containing the document class and chapter includes.')
-        else:
-            st.error('Include at least one .tex file.')
-citations = st.checkbox('Process citations and bibliography', value=True)
-if st.button('Convert to DOCX', type='primary', disabled=not uploads):
-    try:
-        if len(uploads) == 1 and uploads[0].name.lower().endswith('.zip'):
-            name, source = uploads[0].name, uploads[0].getvalue()
-        else:
-            if any(f.name.lower().endswith('.zip') for f in uploads):
-                raise ValueError('Upload a ZIP by itself.')
-            names = [f.name for f in uploads]
-            if len(names) != len(set(names)):
-                raise ValueError('Two files have the same name. Upload the project as a ZIP to preserve folders.')
-            if not main_path:
-                raise ValueError('Select the main .tex file.')
-            buffer = io.BytesIO()
-            with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-                for f in uploads:
-                    archive.writestr(f.name, f.getvalue())
-            name, source = 'project.zip', buffer.getvalue()
-        with st.spinner('Converting your document...'):
-            data, notes = convert(name, source, main_path, citations)
-        st.success('Conversion complete. Download your Word document below.')
-        output_name = Path(main_path or uploads[0].name).stem + '.docx'
-        st.download_button('Download Word document', data=data, file_name=output_name, mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
-        if notes:
-            with st.expander('Conversion notes', expanded=True):
-                st.code(notes)
-    except (ValueError, zipfile.BadZipFile) as exc:
-        st.error(str(exc) or 'The ZIP file is invalid.')
-st.divider()
-st.caption('Supported equations are converted to editable Word equations. Custom commands, complex tables, figures, citations and formatting may require manual correction. Review the output before use.')
-st.caption('Files are processed on the machine hosting the app and temporary files are removed after conversion. Only use trusted input; this app is not hardened for untrusted public uploads.')
+                st.error('Include at least one .tex file.')
+    citations = st.checkbox('Process citations and bibliography', value=True)
+    if st.button('Convert to DOCX', type='primary', disabled=not uploads):
+        try:
+            if len(uploads) == 1 and uploads[0].name.lower().endswith('.zip'):
+                name, source = uploads[0].name, uploads[0].getvalue()
+            else:
+                if any(f.name.lower().endswith('.zip') for f in uploads):
+                    raise ValueError('Upload a ZIP by itself.')
+                names = [f.name for f in uploads]
+                if len(names) != len(set(names)):
+                    raise ValueError('Two files have the same name. Upload the project as a ZIP to preserve folders.')
+                if not main_path:
+                    raise ValueError('Select the main .tex file.')
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    for f in uploads:
+                        archive.writestr(f.name, f.getvalue())
+                name, source = 'project.zip', buffer.getvalue()
+            with st.spinner('Converting your document...'):
+                data, notes = convert(name, source, main_path, citations)
+            st.success('Conversion complete. Download your Word document below.')
+            output_name = Path(main_path or uploads[0].name).stem + '.docx'
+            st.download_button('Download Word document', data=data, file_name=output_name, mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+            if notes:
+                with st.expander('Conversion notes', expanded=True):
+                    st.code(notes)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            st.error(str(exc) or 'The ZIP file is invalid.')
+    st.divider()
+    st.caption('Supported equations are converted to editable Word equations. Custom commands, complex tables, figures, citations and formatting may require manual correction. Review the output before use.')
+    st.caption('Files are processed on the machine hosting the app and temporary files are removed after conversion. Only use trusted input; this app is not hardened for untrusted public uploads.')
+else:
+    st.subheader('Word to LaTeX and PDF')
+    st.write('Upload a Word document to generate a LaTeX project and a PDF. Figures are included in the project ZIP.')
+    word_file = st.file_uploader('Choose a Word document', type=['docx'], key='word_upload')
+    if st.button('Convert Word document', type='primary', disabled=word_file is None):
+        st.session_state.pop('word_conversion', None)
+        try:
+            with st.spinner('Converting the document and compiling the PDF...'):
+                result = convert_word_to_latex(word_file.name, word_file.getvalue())
+            st.session_state['word_conversion'] = (word_file.name, result)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            st.error(str(exc))
+    result_state = st.session_state.get('word_conversion')
+    if result_state and word_file and result_state[0] == word_file.name:
+        name, (latex, project, pdf, warnings, error) = result_state
+        st.success('LaTeX project created.' if not pdf else 'LaTeX project and PDF created.')
+        stem = Path(name).stem
+        st.download_button('Download LaTeX project ZIP', project, file_name=stem + '_latex.zip', mime='application/zip')
+        st.download_button('Download LaTeX file', latex, file_name=stem + '.tex', mime='text/plain', help='For figures, also download and extract the project ZIP.')
+        if pdf:
+            st.download_button('Download PDF', pdf, file_name=stem + '.pdf', mime='application/pdf')
+        if error:
+            st.error('PDF could not be compiled. The LaTeX project is still available to download.')
+            with st.expander('PDF compilation details'): st.code(error)
+        if warnings:
+            with st.expander('Conversion notes'): st.code(warnings)
+    st.caption('Complex Word layouts, equations, citations, tracked changes, and fields may need manual editing. Check the LaTeX and PDF against your original document. Files are processed on the hosting server.')
