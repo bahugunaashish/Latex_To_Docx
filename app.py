@@ -10,6 +10,8 @@ import streamlit as st
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 MAX_UPLOAD = 50 * 1024 * 1024
 MAX_EXPANDED = 200 * 1024 * 1024
@@ -128,6 +130,45 @@ def clemson_caption_lists(data):
     return output.getvalue()
 
 
+def add_table_of_contents(data):
+    """Insert a Word TOC field with a useful preview until Word updates it."""
+    doc = Document(io.BytesIO(data))
+    paragraphs = list(doc.paragraphs)
+    anchor = next((p for p in paragraphs if p.text.strip() == 'List of Tables' and p.style.name == 'Heading 1'), None)
+    if anchor is None:
+        anchor = next((p for p in paragraphs if p.style.name == 'Heading 1' and p.text.strip() == 'Introduction'), None)
+    if anchor is None:
+        return data
+    headings = [p for p in paragraphs if p.style.name in ('Heading 1', 'Heading 2') and p.text.strip()]
+    title = anchor.insert_paragraph_before()
+    title.paragraph_format.page_break_before = True
+    run = title.add_run('Table of Contents')
+    run.bold = True
+    run.font.size = Pt(16)
+    field_start = anchor.insert_paragraph_before()
+    field_run = field_start.add_run()
+    begin = OxmlElement('w:fldChar'); begin.set(qn('w:fldCharType'), 'begin'); begin.set(qn('w:dirty'), 'true')
+    instruction = OxmlElement('w:instrText'); instruction.set(qn('xml:space'), 'preserve')
+    instruction.text = r' TOC \o "1-2" \h \z \u '
+    separate = OxmlElement('w:fldChar'); separate.set(qn('w:fldCharType'), 'separate')
+    field_run._r.extend([begin, instruction, separate])
+    for heading in headings:
+        item = anchor.insert_paragraph_before(' '.join(heading.text.split()))
+        if heading.style.name == 'Heading 2':
+            item.paragraph_format.left_indent = Pt(18)
+        item.paragraph_format.space_after = Pt(3)
+    end = anchor.insert_paragraph_before()
+    marker = OxmlElement('w:fldChar'); marker.set(qn('w:fldCharType'), 'end')
+    end.add_run()._r.append(marker)
+    settings = doc.settings.element
+    update = settings.find(qn('w:updateFields'))
+    if update is None:
+        update = OxmlElement('w:updateFields'); settings.append(update)
+    update.set(qn('w:val'), 'true')
+    output = io.BytesIO(); doc.save(output)
+    return output.getvalue()
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -186,6 +227,7 @@ def convert(name, data, main_path='', citeproc=True):
         if is_clemson:
             converted = clemson_front_page(converted, original_source)
             converted = clemson_caption_lists(converted)
+            converted = add_table_of_contents(converted)
         return converted, result.stderr.strip()
 
 
