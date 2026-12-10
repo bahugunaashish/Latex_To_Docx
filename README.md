@@ -1,0 +1,24 @@
+# LaTeX to Word
+
+A Streamlit app to convert `.tex` files and ZIP projects to editable Microsoft Word `.docx` files with Pandoc. Supported mathematics becomes editable Word equations. ZIP projects can include figures, included TeX files, and BibTeX bibliographies.
+
+## Run locally
+
+Install Python 3.9 or newer and [Pandoc](https://pandoc.org/installing.html), then run:
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Open the URL Streamlit prints. Upload a `.tex` file, or a ZIP containing the project with its original directory structure. If there are multiple main files, enter the path to the desired file relative to the ZIP root. Choose whether to process citations and download the Word file after conversion.
+
+## Streamlit Community Cloud
+
+Deploy this repository on Streamlit Community Cloud with `app.py` as the main file. `requirements.txt` installs Streamlit, and `packages.txt` installs the system Pandoc package. A GitHub commit alone does not deploy the app.
+
+## Limitations and privacy
+
+Pandoc does not run LaTeX and cannot reproduce all packages, custom macros, citation styles, complex tables, figures, cross-references, or page layouts. Check the conversion notes and review the output. References require a supported bibliography and citations in the source. ZIP uploads are limited to 50 MB compressed, 200 MB expanded, and 2,000 entries. Conversion times out after 90 seconds.
+
+Uploads are processed on the server hosting the app; temporary project files are removed after conversion. If hosted online, files are sent to that server. This application is designed for trusted uploads and is not hardened for use as an unrestricted public service. Avoid uploading confidential material to third-party hosting without assessing its privacy practices.
