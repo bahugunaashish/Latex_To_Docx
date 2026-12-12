@@ -289,6 +289,41 @@ def get_pandoc_for_word_export():
     return executable
 
 
+def preserve_malformed_citations(source, filename):
+    """Keep missing-opening-brace citation typos visible without guessing a key."""
+    pattern = re.compile(r'\\(?:citealt|citealp|citet|citep|citeauthor|citeyear|cite)\*?[A-Za-z0-9][A-Za-z0-9:._/+-]*\}')
+    notes = []
+    in_verbatim = False
+    output = []
+    for line_number, line in enumerate(source.splitlines(keepends=True), 1):
+        if in_verbatim:
+            output.append(line)
+            if re.search(r'\\end\s*\{(?:verbatim\*?|lstlisting|minted)\}', line):
+                in_verbatim = False
+            continue
+        if re.search(r'\\begin\s*\{(?:verbatim\*?|lstlisting|minted)\}', line):
+            output.append(line)
+            if not re.search(r'\\end\s*\{(?:verbatim\*?|lstlisting|minted)\}', line):
+                in_verbatim = True
+            continue
+        # Mask inline verbatim and LaTeX comments so examples stay unchanged.
+        protected = [m.span() for m in re.finditer(r'\\verb\*?(?P<delimiter>[^A-Za-z\s])[^\n]*?(?P=delimiter)', line)]
+        for m in re.finditer(r'(?<!\\)%', line):
+            if not any(start <= m.start() < end for start, end in protected):
+                protected.append((m.start(), len(line)))
+                break
+        matches = [m for m in pattern.finditer(line)
+                   if not any(start <= m.start() < end for start, end in protected)]
+        for m in reversed(matches):
+            literal = m.group(0)
+            # These characters cannot contain the delimiter, so verb is lossless.
+            line = line[:m.start()] + r'\verb|' + literal + '|' + line[m.end():]
+        for m in matches:
+            notes.append(f'{filename}, line {line_number}: malformed citation {m.group(0)} was preserved as literal text; it was not resolved as a citation or linked to a reference.')
+        output.append(line)
+    return ''.join(output), notes
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -335,6 +370,8 @@ def convert(name, data, main_path='', citeproc=True):
         conversion_notes = []
         for tex_file in root.rglob('*.tex'):
             tex_source = tex_file.read_text(encoding='utf-8', errors='replace')
+            tex_source, malformed_notes = preserve_malformed_citations(tex_source, tex_file.relative_to(root))
+            conversion_notes.extend(malformed_notes)
             uncommented = re.sub(r'(?<!\\)%[^\n]*', '', tex_source)
             if re.search(r'\\begin\s*\{(?:alignat|gather|multline|flalign)\}', uncommented):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: multi-line equation row numbering requires manual review.')
@@ -729,3 +766,4 @@ else:
         if warnings:
             with st.expander('Conversion notes'): st.code(warnings)
     st.caption('Complex Word layouts, equations, citations, tracked changes, and fields may need manual editing. Check the LaTeX and PDF against your original document. Files are processed on the hosting server.')
+
