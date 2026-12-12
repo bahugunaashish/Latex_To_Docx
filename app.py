@@ -369,6 +369,33 @@ def convert(name, data, main_path='', citeproc=True):
 
 
 
+def summarize_latex_failure(output):
+    """Return the actual TeX error and line context instead of only warnings."""
+    lines = output.splitlines()
+    fatal = [i for i, line in enumerate(lines) if re.match(r'^!\s', line)]
+    if fatal:
+        snippets = []
+        for index in fatal[:3]:
+            snippets.extend(lines[max(0, index - 2):min(len(lines), index + 9)])
+        return '\n'.join(snippets)[:7000]
+    # For setup failures such as a missing XeLaTeX format, preserve the end.
+    return output.strip()[-7000:] or 'The LaTeX compiler returned a nonzero exit code without diagnostic output.'
+
+
+def unresolved_hyperref_notes(output):
+    """Summarize missing link targets after the last compilation pass."""
+    targets = list(dict.fromkeys(re.findall(
+        r'LaTeX Warning:\s*Hyper reference\s*[`\u2018]([^\u0027\u2019]+)[\u0027\u2019]\s*.*?undefined',
+        output, flags=re.DOTALL)))
+    if not targets:
+        return ''
+    sample = ', '.join(targets[:8])
+    extra = f' and {len(targets)-8} more' if len(targets) > 8 else ''
+    return (f'Word-to-LaTeX conversion contains {len(targets)} unresolved internal link target(s): '
+            f'{sample}{extra}. Their displayed text remains, but these links may not work in the PDF. '
+            'These warnings do not by themselves stop PDF compilation.')
+
+
 def convert_word_to_latex(name, data):
     if len(data) > MAX_WORD_UPLOAD:
         raise ValueError(f'The Word file is {len(data) / 1024**2:.1f} MiB; the upload limit is 200 MiB.')
@@ -399,17 +426,31 @@ def convert_word_to_latex(name, data):
         warnings = p.stderr.strip()
         error = ''
         pdf = None
+        compiler_logs = []
+        last_output = ''
         try:
             pdf_cmd = ['xelatex', '-no-shell-escape', '-interaction=nonstopmode', '-halt-on-error', 'manuscript.tex']
-            for _ in range(2):
+            for pass_number in range(1, 3):
                 result = subprocess.run(pdf_cmd, cwd=root, capture_output=True, text=True, timeout=300)
+                last_output = '\n'.join(filter(None, [result.stdout, result.stderr]))
+                compiler_logs.append((f'conversion_logs/xelatex-pass-{pass_number}.txt', last_output))
                 if result.returncode:
-                    error = 'PDF compilation failed. ' + (result.stdout or result.stderr)[-4500:]
+                    error = ('PDF compilation failed. The compiler reported:\n'
+                             + summarize_latex_failure(last_output)
+                             + '\n\nThe full compiler transcript is included in the LaTeX project ZIP.')
                     break
             if not error and (root / 'manuscript.pdf').exists():
                 pdf = (root / 'manuscript.pdf').read_bytes()
-        except subprocess.TimeoutExpired:
-            error = 'PDF compilation timed out after 300 seconds.'
+            elif not error:
+                error = 'PDF compilation ended without producing a PDF. Check the compiler transcript in the project ZIP.'
+        except subprocess.TimeoutExpired as exc:
+            details = exc.stdout or ''
+            if isinstance(details, bytes):
+                details = details.decode('utf-8', errors='replace')
+            compiler_logs.append(('conversion_logs/xelatex-timeout.txt', details))
+            error = 'PDF compilation timed out after 300 seconds. The available compiler transcript is included in the project ZIP.'
+        link_notes = unresolved_hyperref_notes(last_output)
+        warnings = '\n'.join(filter(None, [warnings, link_notes]))
         package = io.BytesIO()
         with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
             archive.writestr('manuscript.tex', latex)
@@ -417,6 +458,11 @@ def convert_word_to_latex(name, data):
             if assets.exists():
                 for path in assets.rglob('*'):
                     if path.is_file(): archive.write(path, path.relative_to(root).as_posix())
+            for filename, transcript in compiler_logs:
+                archive.writestr(filename, transcript)
+            log_path = root / 'manuscript.log'
+            if log_path.exists():
+                archive.write(log_path, 'conversion_logs/manuscript.log')
         return latex, package.getvalue(), pdf, warnings, error
 
 st.set_page_config(page_title='LaTeX to Word', page_icon='📄', layout='centered')

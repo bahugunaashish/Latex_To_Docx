@@ -124,6 +124,63 @@ D_{\mathrm{extended}} &= \max\left(0.26,0.514,0.38,0.12\right) \notag\\
         self.assertEqual(tagged, unchanged)
         self.assertTrue(warnings)
 
+    def test_tex_error_details_preserve_fatal_error_and_complete_log(self):
+        from unittest.mock import patch
+        from docx import Document
+        import shutil
+        if not shutil.which('pandoc') or not shutil.which('xelatex'):
+            self.skipTest('Pandoc and XeLaTeX required')
+        word = io.BytesIO()
+        doc = Document()
+        doc.add_paragraph('PDF log test')
+        doc.save(word)
+        real_run = namespace['subprocess'].run
+        transcript = ("LaTeX Warning: Hyper reference `chapter-5' on page 3 undefined.\n" * 90
+                      + "! LaTeX Error: File `example.sty' not found.\n"
+                      + "l.42 \\usepackage{example}\n" + 'Further details.\n' * 1000)
+        def run(args, *a, **kw):
+            if args[0] == 'xelatex':
+                return types.SimpleNamespace(returncode=1, stdout=transcript, stderr='')
+            return real_run(args, *a, **kw)
+        with patch.object(namespace['subprocess'], 'run', side_effect=run):
+            latex, project, pdf, warnings, error = namespace['convert_word_to_latex']('test.docx', word.getvalue())
+        self.assertIsNone(pdf)
+        self.assertIn("File `example.sty' not found", error)
+        self.assertIn('chapter-5', warnings)
+        with zipfile.ZipFile(io.BytesIO(project)) as z:
+            self.assertEqual(z.read('conversion_logs/xelatex-pass-1.txt').decode(), transcript)
+
+    def test_reference_warning_does_not_prevent_successful_pdf(self):
+        from unittest.mock import patch
+        from docx import Document
+        import shutil
+        if not shutil.which('pandoc') or not shutil.which('xelatex'):
+            self.skipTest('Pandoc and XeLaTeX required')
+        word = io.BytesIO()
+        doc = Document()
+        doc.add_paragraph('Reference warning test')
+        doc.save(word)
+        real_run = namespace['subprocess'].run
+        transcript = "LaTeX Warning: Hyper reference `chapter-5' on page 3 undefined on input line 268."
+        def run(args, *a, **kw):
+            if args[0] == 'xelatex':
+                Path(kw['cwd'], 'manuscript.pdf').write_bytes(b'%PDF-1.4\n')
+                return types.SimpleNamespace(returncode=0, stdout=transcript, stderr='')
+            return real_run(args, *a, **kw)
+        with patch.object(namespace['subprocess'], 'run', side_effect=run):
+            latex, project, pdf, warnings, error = namespace['convert_word_to_latex']('test.docx', word.getvalue())
+        self.assertTrue(pdf.startswith(b'%PDF-'))
+        self.assertFalse(error)
+        self.assertIn('chapter-5', warnings)
+        with zipfile.ZipFile(io.BytesIO(project)) as z:
+            self.assertIn('conversion_logs/xelatex-pass-2.txt', z.namelist())
+
+    def test_undefined_hyperlinks_are_nonfatal_warnings(self):
+        sample = "LaTeX Warning: Hyper reference `_Toc222317362' on page 3 undefined on input line 272."
+        note = namespace['unresolved_hyperref_notes'](sample)
+        self.assertIn('_Toc222317362', note)
+        self.assertIn('do not by themselves stop PDF compilation', note)
+
     def test_word_file_larger_than_old_expanded_and_entry_limits(self):
         import shutil
         if not shutil.which('pandoc') or not shutil.which('xelatex'):
