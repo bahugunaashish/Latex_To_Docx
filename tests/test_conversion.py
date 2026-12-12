@@ -124,6 +124,51 @@ D_{\mathrm{extended}} &= \max\left(0.26,0.514,0.38,0.12\right) \notag\\
         self.assertEqual(tagged, unchanged)
         self.assertTrue(warnings)
 
+    def test_repairs_only_unique_missing_heading_links(self):
+        latex = (r'\hyperref[_Toc194750198]{Overview and motivation}' '\n'
+                 r'\hyperref[chapter-1]{Chapter 1}' '\n'
+                 r'\hyperref[missing]{Same title}' '\n'
+                 r'\hyperref[not-a-heading]{Other thing}' '\n'
+                 r'\hyperref[already-valid]{Already linked}' '\n'
+                 r'\section{Overview and motivation}\label{overview-and-motivation}' '\n'
+                 r'\section{Chapter 1}\label{chapter-1-new}' '\n'
+                 r'\section{Same title}\label{same-1}' '\n'
+                 r'\section{Same title}\label{same-2}' '\n'
+                 r'\section{Already linked}\label{already-valid}')
+        result, count = namespace['repair_word_heading_links'](latex)
+        self.assertEqual(count, 2)
+        self.assertIn(r'\hyperref[overview-and-motivation]{Overview and motivation}', result)
+        self.assertIn(r'\hyperref[chapter-1-new]{Chapter 1}', result)
+        self.assertIn(r'\hyperref[missing]{Same title}', result)
+        self.assertIn(r'\hyperref[not-a-heading]{Other thing}', result)
+        self.assertIn(r'\hyperref[already-valid]{Already linked}', result)
+
+    def test_docx_with_broken_toc_link_is_reconnected(self):
+        import shutil
+        if not shutil.which('pandoc') or not shutil.which('xelatex'):
+            self.skipTest('Pandoc and XeLaTeX required')
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        word = io.BytesIO()
+        doc = Document()
+        paragraph = doc.add_paragraph('Contents ')
+        link = OxmlElement('w:hyperlink')
+        link.set(qn('w:anchor'), '_Toc194750198')
+        run = OxmlElement('w:r')
+        text = OxmlElement('w:t')
+        text.text = 'Overview and motivation'
+        run.append(text)
+        link.append(run)
+        paragraph._p.append(link)
+        doc.add_heading('Overview and motivation', level=1)
+        doc.save(word)
+        latex, project, pdf, warnings, error = namespace['convert_word_to_latex']('test.docx', word.getvalue())
+        self.assertIn(rb'\hyperref[overview-and-motivation]{Overview and motivation}', latex)
+        self.assertIn('Reconnected 1 internal Word link', warnings)
+        with zipfile.ZipFile(io.BytesIO(project)) as z:
+            self.assertEqual(z.read('manuscript.tex'), latex)
+
     def test_tex_error_details_preserve_fatal_error_and_complete_log(self):
         from unittest.mock import patch
         from docx import Document
