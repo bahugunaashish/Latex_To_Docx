@@ -369,6 +369,74 @@ def convert(name, data, main_path='', citeproc=True):
 
 
 
+def repair_word_heading_links(latex_source):
+    """Reconnect missing Word links when their text uniquely matches a heading.
+
+    Only change a target when it is missing and the visible text matches one
+    existing LaTeX heading exactly after simple formatting normalization.
+    Ambiguous or otherwise unrecognized links remain untouched.
+    """
+    import unicodedata
+
+    def braced(start):
+        if start >= len(latex_source) or latex_source[start] != '{':
+            return None
+        depth, i = 1, start + 1
+        while i < len(latex_source):
+            if latex_source[i] == '\\' and i + 1 < len(latex_source):
+                i += 2
+                continue
+            if latex_source[i] == '{':
+                depth += 1
+            elif latex_source[i] == '}':
+                depth -= 1
+                if not depth:
+                    return latex_source[start + 1:i], i + 1
+            i += 1
+        return None
+
+    def key(value):
+        # Preserve text inside common formatting commands; reject unknown
+        # commands so that a partial match cannot send a reader to a wrong page.
+        value = re.sub(r'\\(?:textbf|textit|texttt|textsf|textsc|emph|mbox|underline)\s*', '', value)
+        value = re.sub(r'\\(?:protect|ignorespaces)\b', '', value)
+        value = re.sub(r'\\([&%_#$])', r'\1', value)
+        if '\\' in value or '$' in value:
+            return None
+        value = unicodedata.normalize('NFKC', value).casefold()
+        return ' '.join(''.join(c if c.isalnum() else ' ' for c in value).split()) or None
+
+    labels = set(re.findall(r'\\label\s*\{([^{}]+)\}', latex_source))
+    headings = {}
+    header = re.compile(r'\\(?:part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\s*\{')
+    for match in header.finditer(latex_source):
+        title = braced(match.end() - 1)
+        if not title:
+            continue
+        after = re.match(r'\s*\\label\s*\{([^{}]+)\}', latex_source[title[1]:])
+        normalized = key(title[0])
+        if after and normalized:
+            headings.setdefault(normalized, set()).add(after.group(1))
+
+    replacements = []
+    link_pattern = re.compile(r'\\hyperref\[([^\]]+)\]\s*\{')
+    for match in link_pattern.finditer(latex_source):
+        old_target = match.group(1)
+        if old_target in labels:
+            continue
+        body = braced(match.end() - 1)
+        if not body:
+            continue
+        normalized = key(body[0])
+        matches = headings.get(normalized, set()) if normalized else set()
+        if len(matches) == 1:
+            replacement = next(iter(matches))
+            replacements.append((match.start(1), match.end(1), replacement))
+    for start, end, replacement in reversed(replacements):
+        latex_source = latex_source[:start] + replacement + latex_source[end:]
+    return latex_source, len(replacements)
+
+
 def summarize_latex_failure(output):
     """Return the actual TeX error and line context instead of only warnings."""
     lines = output.splitlines()
@@ -422,8 +490,14 @@ def convert_word_to_latex(name, data):
             raise ValueError('DOCX conversion timed out after 300 seconds.') from exc
         if p.returncode:
             raise ValueError('Could not convert the Word file: ' + (p.stderr or 'Unknown error')[-4000:])
-        latex = (root / 'manuscript.tex').read_bytes()
-        warnings = p.stderr.strip()
+        latex_path = root / 'manuscript.tex'
+        latex_text = latex_path.read_text(encoding='utf-8')
+        latex_text, repaired_links = repair_word_heading_links(latex_text)
+        latex_path.write_text(latex_text, encoding='utf-8')
+        latex = latex_text.encode('utf-8')
+        repair_note = (f'Reconnected {repaired_links} internal Word link(s) to uniquely matching headings.'
+                       if repaired_links else '')
+        warnings = '\n'.join(filter(None, [p.stderr.strip(), repair_note]))
         error = ''
         pdf = None
         compiler_logs = []
