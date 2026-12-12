@@ -170,6 +170,86 @@ def add_table_of_contents(data):
 
 
 
+def normalize_align_environments(source):
+    """Convert align blocks to editable displays with correct row numbering.
+
+    Consecutive unnumbered rows are grouped with the next numbered row.
+    Row separators inside nested environments and braces are preserved.
+    """
+    pattern = re.compile(r"\\begin\s*\{(align\*?)\}(.*?)\\end\s*\{\1\}", re.DOTALL)
+    visible = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), source)
+    replacements, warnings = [], []
+    for match in pattern.finditer(visible):
+        env = match.group(1)
+        body = source[match.start(2):match.end(2)]
+        if re.search(r'\\(?:tag|intertext|shortintertext|displaybreak)\b', body):
+            warnings.append(f'{env} block with custom tag or intertext needs manual review')
+            continue
+        body = re.sub(r'(?<!\\)%[^\n]*', '', body)
+        rows, start, i, depth, nested = [], 0, 0, 0, []
+        while i < len(body):
+            if body[i] == '\\':
+                environment = re.match(r'\\(begin|end)\s*\{([^{}]+)\}', body[i:])
+                if environment:
+                    command, name = environment.groups()
+                    if command == 'begin':
+                        nested.append(name)
+                    elif nested and nested[-1] == name:
+                        nested.pop()
+                    i += environment.end()
+                    continue
+                if body.startswith('\\\\', i) and depth == 0 and not nested:
+                    rows.append(body[start:i])
+                    i += 2
+                    if i < len(body) and body[i] == '*':
+                        i += 1
+                    spacing = re.match(r'\s*\[[^\]]*\]', body[i:])
+                    if spacing:
+                        i += spacing.end()
+                    start = i
+                    continue
+                if i + 1 < len(body) and not body[i+1].isalpha():
+                    i += 2
+                    continue
+            if body[i] == '{':
+                depth += 1
+            elif body[i] == '}':
+                depth -= 1
+            i += 1
+        rows.append(body[start:])
+        if depth != 0 or nested:
+            warnings.append(f'{env} block has unbalanced nested content; check it manually')
+            continue
+        groups, pending = [], []
+        for row in rows:
+            row = row.strip()
+            if not row:
+                continue
+            suppress = env.endswith('*') or bool(re.search(r'\\(?:notag|nonumber)\b', row))
+            labels = re.findall(r'\\label\s*\{([^{}]+)\}', row)
+            row = re.sub(r'\\(?:notag|nonumber)\b', '', row)
+            row = re.sub(r'\\label\s*\{[^{}]+\}', '', row).strip()
+            if suppress and labels:
+                warnings.append('label on an unnumbered align row cannot be resolved')
+            pending.append(row)
+            if not suppress:
+                groups.append((pending, labels, True))
+                pending = []
+        if pending:
+            groups.append((pending, [], False))
+        rendered = []
+        for group, labels, numbered in groups:
+            kind = 'equation' if numbered else 'equation*'
+            aligned = '\\\\\n'.join(group)
+            label_text = ''.join('\\label{' + label + '}' for label in labels)
+            rendered.append('\\begin{' + kind + '}\n\\begin{aligned}\n' + aligned
+                            + '\n\\end{aligned}' + label_text + '\n\\end{' + kind + '}')
+        replacements.append((match.start(), match.end(), '\n\n'.join(rendered)))
+    for start, end, replacement in reversed(replacements):
+        source = source[:start] + replacement + source[end:]
+    return source, warnings
+
+
 def mark_numbered_equations(source, counter):
     """Mark ordinary numbered equations before Pandoc discards their environment.
 
@@ -253,12 +333,14 @@ def convert(name, data, main_path='', citeproc=True):
         for tex_file in root.rglob('*.tex'):
             tex_source = tex_file.read_text(encoding='utf-8', errors='replace')
             uncommented = re.sub(r'(?<!\\)%[^\n]*', '', tex_source)
-            if re.search(r'\\begin\s*\{(?:align|alignat|gather|multline|flalign)\}', uncommented):
+            if re.search(r'\\begin\s*\{(?:alignat|gather|multline|flalign)\}', uncommented):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: multi-line equation row numbering requires manual review.')
             if re.search(r'\\(?:tag|numberwithin|counterwithin|setcounter)\b', uncommented):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: custom equation or counter numbering requires manual review.')
             if re.search(r'\\(?:cref|Cref|crefrange|Cref[rm]ange)\b', uncommented):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: cleveref commands may need manual review in Word.')
+            tex_source, align_warnings = normalize_align_environments(tex_source)
+            conversion_notes.extend(f'{tex_file.relative_to(root)}: {warning}.' for warning in align_warnings)
             tex_file.write_text(mark_numbered_equations(tex_source, counter), encoding='utf-8')
         chaptered = bool(re.search(r'\\documentclass(?:\[[^]]*\])?\s*\{(?:book|report|ClemsonThesis)\}', original_source))
         output = root / 'output.docx'

@@ -63,6 +63,67 @@ Equation~\eqref{eq:second} follows.
         self.assertIn('ref-smith2020', anchors)
         self.assertIn('ref-smith2020', bookmarks)
 
+    def test_align_notag_equations_are_editable_and_referenced(self):
+        latex = r"""\documentclass{report}
+\begin{document}\chapter{Example}
+References: \eqref{eq:core_peak_area}, \eqref{eq:core_reference_area},
+\eqref{eq:core_crushing_area}, \eqref{eq:example_cover_damage}.
+\begin{align}
+p_{\mathrm{core}}\left(t;-0.003\right) &: \text{core area reaching peak-strength strain} \label{eq:core_peak_area} \\
+p_{\mathrm{core}}\left(t;-0.005\right) &: \text{core area reaching the common reference strain} \label{eq:core_reference_area} \\
+p_{\mathrm{core}}\left(t;-0.015\right) &: \text{core area reaching the specified} \notag\\
+&\quad \text{crushing-strength strain} \label{eq:core_crushing_area}
+\end{align}
+\begin{align}
+D_c &= 0.2 + \frac{0.37-0.25}{0.65-0.25}(0.4-0.2) \notag\\
+&= 0.26 \label{eq:example_cover_damage}
+\end{align}
+\begin{align}
+D_{\mathrm{core}} &= 0.4 + \frac{0.85-0.65}{1.00-0.65}(0.6-0.4) \notag\\
+&\approx 0.514 \label{eq:example_core_damage}
+\end{align}
+\begin{align}
+D_{\mathrm{extended}} &= \max\left(0.26,0.514,0.38,0.12\right) \notag\\
+&= 0.514 \label{eq:example_extended_damage}
+\end{align}
+\begin{align*} x &= 1 \\ y &= 2 \end{align*}
+\end{document}"""
+        output, notes = namespace['convert']('main.tex', latex.encode())
+        self.assertNotIn('Could not convert TeX math', notes)
+        self.assertNotIn('multi-line equation row numbering', notes)
+        from xml.etree import ElementTree as ET
+        with zipfile.ZipFile(io.BytesIO(output)) as z:
+            root = ET.fromstring(z.read('word/document.xml'))
+        w = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+        m = '{http://schemas.openxmlformats.org/officeDocument/2006/math}'
+        texts = [node.text or '' for node in root.iter(w + 't')]
+        anchors = {node.get(w + 'anchor') for node in root.iter(w + 'hyperlink')}
+        bookmarks = {node.get(w + 'name') for node in root.iter(w + 'bookmarkStart')}
+        for number in ('(1.1)', '(1.2)', '(1.3)', '(1.4)'):
+            self.assertGreaterEqual(texts.count(number), 2)
+        self.assertIn('(1.5)', texts)
+        self.assertIn('(1.6)', texts)
+        self.assertNotIn('(1.7)', texts)
+        for label in ('eq:core_peak_area', 'eq:core_reference_area',
+                      'eq:core_crushing_area', 'eq:example_cover_damage'):
+            self.assertIn(label, anchors)
+            self.assertIn(label, bookmarks)
+        self.assertEqual(len(list(root.iter(m + 'oMath'))), 7)
+        math_text = ' '.join(node.text or '' for node in root.iter(m + 't'))
+        self.assertIn('crushing-strength strain', math_text)
+        self.assertIn('0.26', math_text)
+
+    def test_align_nested_cases_and_custom_tags(self):
+        source = r"\begin{align} f(x) &= \begin{cases} 1 & x>0 \\ 0 & x<0 \end{cases} \label{eq:piece} \end{align}"
+        transformed, warnings = namespace['normalize_align_environments'](source)
+        self.assertEqual(warnings, [])
+        self.assertEqual(transformed.count(r'\begin{equation}'), 1)
+        self.assertIn(r'\begin{cases}', transformed)
+        tagged = r'\begin{align}x &= y \tag{A}\end{align}'
+        unchanged, warnings = namespace['normalize_align_environments'](tagged)
+        self.assertEqual(tagged, unchanged)
+        self.assertTrue(warnings)
+
     def test_comments_are_not_marked_and_numbered_labels_are_preserved(self):
         source = r"% \begin{equation}x=y\end{equation}" + "\n" + r"\begin{equation}\label{eq:a}a=b\end{equation}"
         marked = namespace['mark_numbered_equations'](source, [0])
