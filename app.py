@@ -324,6 +324,48 @@ def preserve_malformed_citations(source, filename):
     return ''.join(output), notes
 
 
+def normalize_simple_equation_formatting(source, filename):
+    """Remove two layout-only constructs unsupported by Pandoc's math reader."""
+    visible = re.sub(r'(?<!\\)%[^\n]*', lambda m: ' ' * len(m.group()), source)
+    protected = [(m.start(), m.end()) for m in re.finditer(
+        r'\\begin\s*\{(verbatim\*?|lstlisting|minted)\}.*?\\end\s*\{\1\}', visible, re.DOTALL)]
+    protected += [m.span() for m in re.finditer(r'\\verb\*?(?P<d>[^A-Za-z\s])[^\n]*?(?P=d)', visible)]
+    pattern = re.compile(r'\\begin\s*\{(equation\*?)\}(.*?)\\end\s*\{\1\}', re.DOTALL)
+    changes, notes = [], []
+    for match in pattern.finditer(visible):
+        if any(start <= match.start() < end for start, end in protected):
+            continue
+        body = source[match.start(2):match.end(2)]
+        original = body
+        # Only a standalone centering declaration at the start of an equation.
+        body, center_count = re.subn(r'^(\s*(?:\\label\s*\{[^{}]*\}\s*)*)\\centering\b\s*', r'\1', body, count=1)
+        # Remove a final row break only when it is outside nested environments.
+        endings = re.search(r'\\\\\s*$', body)
+        trailing = bool(endings and not re.search(r'(?<!\\)%', body[endings.start():]))
+        if trailing:
+            before = body[:endings.start()]
+            tokens = re.findall(r'\\(begin|end)\s*\{([^{}]+)\}', before)
+            stack = []
+            for kind, env in tokens:
+                if kind == 'begin': stack.append(env)
+                elif stack and stack[-1] == env: stack.pop()
+                else: stack.append('unbalanced')
+            if not stack:
+                body = before + body[endings.end():]
+            else:
+                trailing = False
+        if body != original:
+            changes.append((match.start(2), match.end(2), body))
+            line = source.count('\n', 0, match.start()) + 1
+            reasons = []
+            if center_count: reasons.append('removed a centering command inside the equation')
+            if trailing: reasons.append('removed a trailing row break')
+            notes.append(f'{filename}, line {line}: for Word conversion only, ' + ' and '.join(reasons) + '. Check the equation in Word; the uploaded LaTeX was not changed.')
+    for start, end, value in reversed(changes):
+        source = source[:start] + value + source[end:]
+    return source, notes
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -379,6 +421,8 @@ def convert(name, data, main_path='', citeproc=True):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: custom equation or counter numbering requires manual review.')
             if re.search(r'\\(?:cref|Cref|crefrange|Cref[rm]ange)\b', uncommented):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: cleveref commands may need manual review in Word.')
+            tex_source, math_format_notes = normalize_simple_equation_formatting(tex_source, tex_file.relative_to(root))
+            conversion_notes.extend(math_format_notes)
             tex_source, align_warnings = normalize_align_environments(tex_source)
             conversion_notes.extend(f'{tex_file.relative_to(root)}: {warning}.' for warning in align_warnings)
             tex_file.write_text(mark_numbered_equations(tex_source, counter), encoding='utf-8')
@@ -766,4 +810,5 @@ else:
         if warnings:
             with st.expander('Conversion notes'): st.code(warnings)
     st.caption('Complex Word layouts, equations, citations, tracked changes, and fields may need manual editing. Check the LaTeX and PDF against your original document. Files are processed on the hosting server.')
+
 
