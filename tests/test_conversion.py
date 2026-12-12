@@ -124,6 +124,30 @@ D_{\mathrm{extended}} &= \max\left(0.26,0.514,0.38,0.12\right) \notag\\
         self.assertEqual(tagged, unchanged)
         self.assertTrue(warnings)
 
+    def test_word_file_larger_than_old_expanded_and_entry_limits(self):
+        import shutil
+        if not shutil.which('pandoc') or not shutil.which('xelatex'):
+            self.skipTest('Pandoc and XeLaTeX are required for Word conversion')
+        from docx import Document
+        base = io.BytesIO()
+        document = Document()
+        document.add_paragraph('Large document conversion test.')
+        document.save(base)
+        output = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base.getvalue())) as source, \
+                zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                target.writestr(item, source.read(item.filename))
+            for i in range(5001):
+                target.writestr(f'customXml/test_{i:05}.txt', b'')
+            with target.open('customXml/large-unused.bin', 'w') as entry:
+                for _ in range(201):
+                    entry.write(b'0' * (1024 * 1024))
+        latex, project, pdf, warnings, error = namespace['convert_word_to_latex'](
+            'large.docx', output.getvalue())
+        self.assertIn(b'Large document conversion test', latex)
+        self.assertTrue(zipfile.is_zipfile(io.BytesIO(project)))
+
     def test_comments_are_not_marked_and_numbered_labels_are_preserved(self):
         source = r"% \begin{equation}x=y\end{equation}" + "\n" + r"\begin{equation}\label{eq:a}a=b\end{equation}"
         marked = namespace['mark_numbered_equations'](source, [0])
