@@ -124,6 +124,47 @@ D_{\mathrm{extended}} &= \max\left(0.26,0.514,0.38,0.12\right) \notag\\
         self.assertEqual(tagged, unchanged)
         self.assertTrue(warnings)
 
+    def test_metafile_figures_convert_to_pdf_and_update_latex(self):
+        import shutil, subprocess, tempfile
+        if not shutil.which('inkscape'):
+            self.skipTest('Inkscape is required')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / 'assets' / 'media'
+            media.mkdir(parents=True)
+            svg = media / 'source.svg'
+            svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" fill="red"/></svg>')
+            emf = media / 'test.emf'
+            result = subprocess.run(['inkscape', str(svg), '--export-filename=' + str(emf)], capture_output=True, timeout=30)
+            if result.returncode or not emf.exists():
+                self.skipTest('Inkscape cannot generate a test EMF')
+            source = r'\includegraphics[width=2in]{assets/media/test.emf}'
+            text, note, error = namespace['convert_word_metafiles'](root, source)
+            self.assertFalse(error)
+            self.assertIn('Converted 1 EMF/WMF', note)
+            self.assertIn(r'\includegraphics[width=2in]{assets/media/test.emf.pdf}', text)
+            self.assertTrue(emf.exists())
+            self.assertTrue((media / 'test.emf.pdf').read_bytes().startswith(b'%PDF-'))
+
+    def test_missing_metafile_is_reported_without_destroying_reference(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            source = r'\includegraphics{assets/media/missing.emf}'
+            text, note, error = namespace['convert_word_metafiles'](Path(directory), source)
+            self.assertEqual(text, source)
+            self.assertTrue(error)
+
+    def test_unicode_math_font_support_is_added_to_pandoc_document(self):
+        source = (r'\documentclass{article}' '\n' r'\usepackage{unicode-math}' '\n'
+                  r'\begin{document}' '\n' r'\(\mathbf{\varepsilon}\) and ≤ 𝜆₀ Φ' '\n' r'\end{document}')
+        text, note = namespace['improve_word_math_rendering'](source)
+        self.assertIn(r'\newunicodechar{≤}', text)
+        self.assertIn(r'\newunicodechar{𝜆}', text)
+        self.assertIn(r'\newunicodechar{₀}', text)
+        self.assertNotIn(r'\newunicodechar{Φ}', text)
+        self.assertIn(r'\let\mathbf\symbf', text)
+        self.assertIn('font handling', note)
+
     def test_repairs_only_unique_missing_heading_links(self):
         latex = (r'\hyperref[_Toc194750198]{Overview and motivation}' '\n'
                  r'\hyperref[chapter-1]{Chapter 1}' '\n'

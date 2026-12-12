@@ -464,13 +464,112 @@ def unresolved_hyperref_notes(output):
             'These warnings do not by themselves stop PDF compilation.')
 
 
+def improve_word_math_rendering(latex_text):
+    """Provide a text-mode fallback for math glyphs in Pandoc's Word export.
+
+    Word sometimes stores mathematical symbols as Unicode text rather than
+    equations. Latin Modern Roman lacks some of these glyphs, but Latin Modern
+    Math contains them. Unicode subscripts are rendered as math subscripts.
+    For unicode-math, use its symbolic bold alphabet instead of text-font bold.
+    """
+    if r'\usepackage{unicode-math}' not in latex_text or r'\begin{document}' not in latex_text:
+        return latex_text, ''
+    subscripts = '₀₁₂₃₄₅₆₇₈₉'
+    operators = '≈≤≥≠⋅∼∇∞∈∉∑∏√∂∫'
+    chars = sorted({c for c in latex_text if 0x1D400 <= ord(c) <= 0x1D7FF
+                    or 0x03B1 <= ord(c) <= 0x03C9
+                    or c in operators or c in subscripts}, key=ord)
+    definitions = []
+    if chars:
+        definitions = [r'\usepackage{newunicodechar}',
+                       r'\newfontfamily\wordmathfallback{Latin Modern Math}']
+        for char in chars:
+            if char in subscripts:
+                replacement = r'\ensuremath{{}_' + str(subscripts.index(char)) + '}'
+            else:
+                code = f'{ord(char):X}'
+                replacement = (r'\ifmmode\text{\wordmathfallback\symbol{"' + code
+                               + r'}}\else{\wordmathfallback\symbol{"' + code + r'}}\fi')
+            definitions.append(r'\newunicodechar{' + char + '}{' + replacement + '}')
+    if definitions:
+        latex_text = latex_text.replace(r'\begin{document}', '\n'.join(definitions) + '\n' + r'\begin{document}', 1)
+    # Pandoc may encode Word's bold Greek as \mathbf{\varepsilon}. With
+    # unicode-math, the text-font version of \mathbf can drop those glyphs.
+    if r'\mathbf' in latex_text:
+        latex_text = latex_text.replace(r'\begin{document}', r'\begin{document}' + '\n' + r'\let\mathbf\symbf', 1)
+    return latex_text, ('Added mathematical-symbol font handling; check the resulting equations and formatting.' if chars else '')
+
+
+def convert_word_metafiles(root, latex_text):
+    """Convert extracted EMF/WMF figures to vector PDFs for XeLaTeX.
+
+    Returns the updated LaTeX, a note, and a blocking PDF-conversion error.
+    Source metafiles remain in the downloadable project for reference.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    pattern = re.compile(r'(\\includegraphics(?:\[[^\]]*\])?\{)([^{}]+\.(?:emf|wmf))(\})', re.IGNORECASE)
+    names = list(dict.fromkeys(match.group(2) for match in pattern.finditer(latex_text)))
+    if not names:
+        return latex_text, '', ''
+    inkscape = shutil.which('inkscape')
+    if not inkscape:
+        return latex_text, '', ('The document contains EMF/WMF figures that XeLaTeX cannot read. '
+                                 'Install Inkscape on the server to convert them to PDF. '
+                                 'The original LaTeX project remains available.')
+    root = root.resolve()
+    jobs = []
+    errors = []
+    for name in names:
+        source = (root / name).resolve()
+        if not source.is_relative_to(root) or not source.is_file():
+            errors.append(f'{name}: figure not found in the extracted project')
+            continue
+        target = source.with_name(source.name + '.pdf')
+        if target.exists():
+            errors.append(f'{name}: converted-file name already exists')
+            continue
+        jobs.append((name, source, target))
+
+    def export(job):
+        name, source, target = job
+        try:
+            result = subprocess.run([inkscape, str(source), '--export-filename=' + str(target)],
+                                    cwd=root, capture_output=True, text=True, timeout=180)
+            if result.returncode or not target.is_file() or target.stat().st_size == 0:
+                detail = (result.stderr or result.stdout or 'No PDF generated').strip()[-500:]
+                return name, None, detail
+            with target.open('rb') as pdf:
+                if pdf.read(5) != b'%PDF-':
+                    return name, None, 'Converted file is not a PDF'
+            return name, name + '.pdf', None
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return name, None, str(exc) or 'Figure conversion timed out'
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(export, jobs))
+    converted = {name: target for name, target, error in outcomes if not error}
+    errors.extend(f'{name}: {error}' for name, _, error in outcomes if error)
+    latex_text = pattern.sub(lambda m: m.group(1) + converted.get(m.group(2), m.group(2)) + m.group(3), latex_text)
+    note = (f'Converted {len(converted)} EMF/WMF figure(s) to vector PDF for LaTeX; '
+            'original files are retained in the project ZIP.') if converted else ''
+    if errors:
+        details = '\n'.join(errors[:10])
+        if len(errors) > 10:
+            details += f'\n... and {len(errors) - 10} more.'
+        return latex_text, note, (f'Could not convert {len(errors)} EMF/WMF figure(s); '
+                                  'PDF compilation was not attempted. Check the figures:\n' + details)
+    return latex_text, note, ''
+
+
 def convert_word_to_latex(name, data):
     if len(data) > MAX_WORD_UPLOAD:
         raise ValueError(f'The Word file is {len(data) / 1024**2:.1f} MiB; the upload limit is 200 MiB.')
     if not zipfile.is_zipfile(io.BytesIO(data)):
         raise ValueError('Please upload a valid .docx file.')
-    if not shutil.which('pandoc') or not shutil.which('xelatex'):
-        raise ValueError('Pandoc and XeLaTeX must be installed on the server.')
+    pandoc = get_pandoc_for_word_export()
+    if not shutil.which('xelatex'):
+        raise ValueError('XeLaTeX must be installed on the server.')
     with zipfile.ZipFile(io.BytesIO(data)) as document:
         entries = document.infolist()
         expanded_size = sum(item.file_size for item in entries)
@@ -483,7 +582,7 @@ def convert_word_to_latex(name, data):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / 'input.docx').write_bytes(data)
-        cmd = ['pandoc', 'input.docx', '--from=docx', '--to=latex', '--standalone', '--extract-media=assets', '--output=manuscript.tex']
+        cmd = [pandoc, 'input.docx', '--from=docx', '--to=latex', '--standalone', '--extract-media=assets', '--output=manuscript.tex']
         try:
             p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=300)
         except subprocess.TimeoutExpired as exc:
@@ -493,18 +592,19 @@ def convert_word_to_latex(name, data):
         latex_path = root / 'manuscript.tex'
         latex_text = latex_path.read_text(encoding='utf-8')
         latex_text, repaired_links = repair_word_heading_links(latex_text)
+        latex_text, math_note = improve_word_math_rendering(latex_text)
+        latex_text, image_note, error = convert_word_metafiles(root, latex_text)
         latex_path.write_text(latex_text, encoding='utf-8')
         latex = latex_text.encode('utf-8')
         repair_note = (f'Reconnected {repaired_links} internal Word link(s) to uniquely matching headings.'
                        if repaired_links else '')
-        warnings = '\n'.join(filter(None, [p.stderr.strip(), repair_note]))
-        error = ''
+        warnings = '\n'.join(filter(None, [p.stderr.strip(), repair_note, image_note, math_note]))
         pdf = None
         compiler_logs = []
         last_output = ''
         try:
             pdf_cmd = ['xelatex', '-no-shell-escape', '-interaction=nonstopmode', '-halt-on-error', 'manuscript.tex']
-            for pass_number in range(1, 3):
+            for pass_number in (range(1, 3) if not error else []):
                 result = subprocess.run(pdf_cmd, cwd=root, capture_output=True, text=True, timeout=300)
                 last_output = '\n'.join(filter(None, [result.stdout, result.stderr]))
                 compiler_logs.append((f'conversion_logs/xelatex-pass-{pass_number}.txt', last_output))
