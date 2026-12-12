@@ -4,14 +4,14 @@ A Streamlit app to convert `.tex` files and ZIP projects to editable Microsoft W
 
 ## Run locally
 
-Install Python 3.9 or newer and [Pandoc](https://pandoc.org/installing.html), then run:
+Install Python 3.9 or newer, then run:
 
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Open the URL Streamlit prints. Upload a `.tex` file, or a ZIP containing the project with its original directory structure. If there are multiple main files, enter the path to the desired file relative to the ZIP root. Choose whether to process citations and download the Word file after conversion.
+The requirements install a bundled Pandoc. Word export uses Pandoc 3.1 or newer. Open the URL Streamlit prints. Upload a `.tex` file, or a ZIP containing the project with its original directory structure. If there are multiple main files, enter the path to the desired file relative to the ZIP root. Choose whether to process citations and download the Word file after conversion.
 
 ## Streamlit Community Cloud
 
@@ -19,7 +19,7 @@ Deploy this repository on Streamlit Community Cloud with `app.py` as the main fi
 
 ## Limitations and privacy
 
-Pandoc does not run LaTeX and cannot reproduce all packages, custom macros, citation styles, complex tables, figures, cross-references, or page layouts. Check the conversion notes and review the output. References require a supported bibliography and citations in the source. ZIP uploads are limited to 50 MB compressed, 200 MB expanded, and 2,000 entries. Conversion times out after 90 seconds.
+The converter numbers ordinary LaTeX equation environments, resolves standard \ref, \eqref and \autoref links to supported equations, figures and tables, and links processed citations to the bibliography when a bibliography is supplied. Chapter-based numbers are supported for report, book and ClemsonThesis classes. Numbers and links are fixed at conversion time; they do not automatically renumber if Word content is edited. Unnumbered equation* environments remain unnumbered. Multi-row align/gather numbering, custom tags/counters, cleveref commands, subfigures and custom document-class numbering require review. Pandoc does not run LaTeX and cannot reproduce every package, custom macro, citation style, complex table, figure, cross-reference or page layout. Check the conversion notes and review the output. References require a supported bibliography and citations in the source. ZIP uploads are limited to 50 MB compressed, 200 MB expanded, and 2,000 entries. Conversion times out after 90 seconds.
 
 Uploads are processed on the server hosting the app; temporary project files are removed after conversion. If hosted online, files are sent to that server. This application is designed for trusted uploads and is not hardened for use as an unrestricted public service. Avoid uploading confidential material to third-party hosting without assessing its privacy practices.
 

@@ -169,11 +169,47 @@ def add_table_of_contents(data):
     return output.getvalue()
 
 
+
+def mark_numbered_equations(source, counter):
+    """Mark ordinary numbered equations before Pandoc discards their environment.
+
+    Preserve comments and starred equations. Align/gather row numbering and
+    custom tags require LaTeX evaluation and are not inferred here.
+    """
+    visible = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m.group(0)), source)
+    pattern = re.compile(r"(\\begin\s*\{equation\})(.*?)(\\end\s*\{equation\})", re.DOTALL)
+    insertions = []
+    for match in pattern.finditer(visible):
+        if re.search(r"\\(?:notag|nonumber)\b", match.group(2)):
+            continue
+        counter[0] += 1
+        marker = r"\label{wordauto-eq-" + str(counter[0]) + "}"
+        insertions.append((match.end(1), marker))
+    for position, marker in reversed(insertions):
+        source = source[:position] + marker + source[position:]
+    return source
+
+
+def get_pandoc_for_word_export():
+    """Use a recent Pandoc; the cross-reference filter needs the Figure API."""
+    try:
+        import pypandoc
+        executable = pypandoc.get_pandoc_path()
+    except (ImportError, OSError):
+        executable = shutil.which('pandoc')
+    if not executable:
+        raise ValueError('Pandoc is not installed. Install the requirements or Pandoc 3.1 or newer.')
+    version = subprocess.run([executable, '--version'], capture_output=True, text=True, timeout=10)
+    match = re.search(r'pandoc\s+(\d+)\.(\d+)', version.stdout)
+    if version.returncode or not match or tuple(map(int, match.groups())) < (3, 1):
+        raise ValueError('The Word cross-reference converter needs Pandoc 3.1 or newer. Install or update pypandoc-binary.')
+    return executable
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
-    if not shutil.which('pandoc'):
-        raise ValueError('Pandoc is not installed. See the setup instructions in the README.')
+    pandoc = get_pandoc_for_word_export()
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         suffix = Path(name).suffix.lower()
@@ -211,10 +247,26 @@ def convert(name, data, main_path='', citeproc=True):
         if re.search(r'\\documentclass(?:\[[^]]*\])?\s*\{ClemsonThesis\}', main.read_text(encoding='utf-8', errors='replace')):
             for tex_file in root.rglob('*.tex'):
                 tex_file.write_text(normalize_clemson(tex_file.read_text(encoding='utf-8', errors='replace')), encoding='utf-8')
+        # Pandoc otherwise loses the distinction between equation and equation*.
+        counter = [0]
+        conversion_notes = []
+        for tex_file in root.rglob('*.tex'):
+            tex_source = tex_file.read_text(encoding='utf-8', errors='replace')
+            uncommented = re.sub(r'(?<!\\)%[^\n]*', '', tex_source)
+            if re.search(r'\\begin\s*\{(?:align|alignat|gather|multline|flalign)\}', uncommented):
+                conversion_notes.append(f'{tex_file.relative_to(root)}: multi-line equation row numbering requires manual review.')
+            if re.search(r'\\(?:tag|numberwithin|counterwithin|setcounter)\b', uncommented):
+                conversion_notes.append(f'{tex_file.relative_to(root)}: custom equation or counter numbering requires manual review.')
+            if re.search(r'\\(?:cref|Cref|crefrange|Cref[rm]ange)\b', uncommented):
+                conversion_notes.append(f'{tex_file.relative_to(root)}: cleveref commands may need manual review in Word.')
+            tex_file.write_text(mark_numbered_equations(tex_source, counter), encoding='utf-8')
+        chaptered = bool(re.search(r'\\documentclass(?:\[[^]]*\])?\s*\{(?:book|report|ClemsonThesis)\}', original_source))
         output = root / 'output.docx'
-        cmd = ['pandoc', str(main), '-f', 'latex', '-t', 'docx', '-o', str(output), '--resource-path', f'{main.parent}:{root}']
+        cmd = [pandoc, str(main), '-f', 'latex', '-t', 'docx', '-o', str(output), '--resource-path', f'{main.parent}:{root}',
+               '--lua-filter', str(Path(__file__).resolve().with_name('crossrefs.lua')),
+               '-M', 'word-chapter-numbering:' + ('true' if chaptered else 'false')]
         if citeproc:
-            cmd.append('--citeproc')
+            cmd.extend(['--citeproc', '-M', 'link-citations=true'])
         try:
             result = subprocess.run(cmd, cwd=main.parent, capture_output=True, text=True, timeout=90)
         except subprocess.TimeoutExpired as exc:
@@ -228,7 +280,7 @@ def convert(name, data, main_path='', citeproc=True):
             converted = clemson_front_page(converted, original_source)
             converted = clemson_caption_lists(converted)
             converted = add_table_of_contents(converted)
-        return converted, result.stderr.strip()
+        return converted, '\n'.join(filter(None, [result.stderr.strip(), *conversion_notes]))
 
 
 
