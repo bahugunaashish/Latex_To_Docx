@@ -15,6 +15,9 @@ from docx.oxml.ns import qn
 
 MAX_UPLOAD = 50 * 1024 * 1024
 MAX_EXPANDED = 200 * 1024 * 1024
+MAX_WORD_UPLOAD = 200 * 1024 * 1024
+MAX_WORD_EXPANDED = 1024 * 1024 * 1024
+MAX_WORD_ENTRIES = 20000
 
 
 
@@ -367,15 +370,19 @@ def convert(name, data, main_path='', citeproc=True):
 
 
 def convert_word_to_latex(name, data):
-    if len(data) > MAX_UPLOAD:
-        raise ValueError('The upload must be no larger than 50 MB.')
+    if len(data) > MAX_WORD_UPLOAD:
+        raise ValueError(f'The Word file is {len(data) / 1024**2:.1f} MiB; the upload limit is 200 MiB.')
     if not zipfile.is_zipfile(io.BytesIO(data)):
         raise ValueError('Please upload a valid .docx file.')
     if not shutil.which('pandoc') or not shutil.which('xelatex'):
         raise ValueError('Pandoc and XeLaTeX must be installed on the server.')
     with zipfile.ZipFile(io.BytesIO(data)) as document:
-        if len(document.infolist()) > 5000 or sum(i.file_size for i in document.infolist()) > MAX_EXPANDED:
-            raise ValueError('The document exceeds 5,000 files or 200 MB uncompressed.')
+        entries = document.infolist()
+        expanded_size = sum(item.file_size for item in entries)
+        if len(entries) > MAX_WORD_ENTRIES:
+            raise ValueError(f'The Word file contains {len(entries):,} entries; the limit is {MAX_WORD_ENTRIES:,}.')
+        if expanded_size > MAX_WORD_EXPANDED:
+            raise ValueError(f'The Word file expands to {expanded_size / 1024**2:.1f} MiB; the limit is {MAX_WORD_EXPANDED / 1024**2:.0f} MiB.')
         if 'word/document.xml' not in document.namelist():
             raise ValueError('This does not appear to be a Word document.')
     with tempfile.TemporaryDirectory() as temp:
@@ -383,9 +390,9 @@ def convert_word_to_latex(name, data):
         (root / 'input.docx').write_bytes(data)
         cmd = ['pandoc', 'input.docx', '--from=docx', '--to=latex', '--standalone', '--extract-media=assets', '--output=manuscript.tex']
         try:
-            p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=90)
+            p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=300)
         except subprocess.TimeoutExpired as exc:
-            raise ValueError('DOCX conversion timed out after 90 seconds.') from exc
+            raise ValueError('DOCX conversion timed out after 300 seconds.') from exc
         if p.returncode:
             raise ValueError('Could not convert the Word file: ' + (p.stderr or 'Unknown error')[-4000:])
         latex = (root / 'manuscript.tex').read_bytes()
@@ -395,14 +402,14 @@ def convert_word_to_latex(name, data):
         try:
             pdf_cmd = ['xelatex', '-no-shell-escape', '-interaction=nonstopmode', '-halt-on-error', 'manuscript.tex']
             for _ in range(2):
-                result = subprocess.run(pdf_cmd, cwd=root, capture_output=True, text=True, timeout=120)
+                result = subprocess.run(pdf_cmd, cwd=root, capture_output=True, text=True, timeout=300)
                 if result.returncode:
                     error = 'PDF compilation failed. ' + (result.stdout or result.stderr)[-4500:]
                     break
             if not error and (root / 'manuscript.pdf').exists():
                 pdf = (root / 'manuscript.pdf').read_bytes()
         except subprocess.TimeoutExpired:
-            error = 'PDF compilation timed out after 120 seconds.'
+            error = 'PDF compilation timed out after 300 seconds.'
         package = io.BytesIO()
         with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
             archive.writestr('manuscript.tex', latex)
@@ -477,6 +484,7 @@ if mode == 'LaTeX → Word':
 else:
     st.subheader('Word to LaTeX and PDF')
     st.write('Upload a Word document to generate a LaTeX project and a PDF. Figures are included in the project ZIP.')
+    st.caption('Word files: up to 200 MiB uploaded and 1 GiB uncompressed. Large documents can take several minutes to convert.')
     word_file = st.file_uploader('Choose a Word document', type=['docx'], key='word_upload')
     if st.button('Convert Word document', type='primary', disabled=word_file is None):
         st.session_state.pop('word_conversion', None)
