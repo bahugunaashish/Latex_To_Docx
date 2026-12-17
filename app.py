@@ -366,6 +366,31 @@ def normalize_simple_equation_formatting(source, filename):
     return source, notes
 
 
+def normalize_legacy_math_roman(source, filename):
+    """Translate simple legacy roman font groups inside math for Pandoc."""
+    visible = re.sub(r'(?<!\\)%[^\n]*', lambda m: ' ' * len(m.group()), source)
+    protected = [m.span() for m in re.finditer(
+        r'\\begin\s*\{(verbatim\*?|lstlisting|minted)\}.*?\\end\s*\{\1\}', visible, re.DOTALL)]
+    protected += [m.span() for m in re.finditer(r'\\verb\*?(?P<d>[^A-Za-z\s])[^\n]*?(?P=d)', visible)]
+    # Cover common inline and displayed math delimiters and environments.
+    math = re.compile(r'(?<!\\)\$\$.*?(?<!\\)\$\$|(?<!\\)\$(?!\$).*?(?<!\\)\$|'
+                      r'\\\(.*?\\\)|\\\[.*?\\\]|'
+                      r'\\begin\s*\{(equation\*?|align\*?|alignat\*?|gather\*?|multline\*?|displaymath|math)\}.*?\\end\s*\{\1\}', re.DOTALL)
+    legacy = re.compile(r'\{\s*\\rm\s+([A-Za-z]+)\s*\}')
+    changes, notes = [], []
+    for span in math.finditer(visible):
+        if any(start <= span.start() < end for start, end in protected):
+            continue
+        for match in legacy.finditer(visible, span.start(), span.end()):
+            label = match.group(1)
+            changes.append((match.start(), match.end(), r'\mathrm{' + label + '}'))
+            line = source.count('\n', 0, match.start()) + 1
+            notes.append(f'{filename}, line {line}: converted legacy math font group {{\\rm {label}}} to \\mathrm{{{label}}} for editable Word math. Check the equation; the original LaTeX file was not changed.')
+    for start, end, replacement in reversed(changes):
+        source = source[:start] + replacement + source[end:]
+    return source, notes
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -421,6 +446,8 @@ def convert(name, data, main_path='', citeproc=True):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: custom equation or counter numbering requires manual review.')
             if re.search(r'\\(?:cref|Cref|crefrange|Cref[rm]ange)\b', uncommented):
                 conversion_notes.append(f'{tex_file.relative_to(root)}: cleveref commands may need manual review in Word.')
+            tex_source, roman_notes = normalize_legacy_math_roman(tex_source, tex_file.relative_to(root))
+            conversion_notes.extend(roman_notes)
             tex_source, math_format_notes = normalize_simple_equation_formatting(tex_source, tex_file.relative_to(root))
             conversion_notes.extend(math_format_notes)
             tex_source, align_warnings = normalize_align_environments(tex_source)
@@ -810,5 +837,6 @@ else:
         if warnings:
             with st.expander('Conversion notes'): st.code(warnings)
     st.caption('Complex Word layouts, equations, citations, tracked changes, and fields may need manual editing. Check the LaTeX and PDF against your original document. Files are processed on the hosting server.')
+
 
 
