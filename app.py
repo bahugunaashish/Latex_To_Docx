@@ -1,4 +1,5 @@
 import io
+import hashlib
 import re
 import shutil
 import subprocess
@@ -860,9 +861,106 @@ def convert_word_to_latex(name, data):
                 archive.write(log_path, 'conversion_logs/manuscript.log')
         return latex, package.getvalue(), pdf, warnings, error
 
+def compile_overleaf_zip(data, main_path, engine):
+    """Compile an exported Overleaf ZIP in an isolated temporary directory."""
+    if len(data) > MAX_UPLOAD:
+        raise ValueError('The ZIP must be no larger than 50 MB.')
+    latexmk = shutil.which('latexmk')
+    if not latexmk:
+        raise ValueError('The server needs latexmk and a TeX distribution to compile projects.')
+    engines = {'XeLaTeX': '-xelatex', 'pdfLaTeX': '-pdf', 'LuaLaTeX': '-lualatex'}
+    if engine not in engines:
+        raise ValueError('Select a supported LaTeX compiler.')
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            items = archive.infolist()
+            if len(items) > 2000 or sum(i.file_size for i in items) > MAX_EXPANDED:
+                raise ValueError('The ZIP exceeds 2,000 files or 200 MB uncompressed.')
+            for item in items:
+                path = PurePosixPath(item.filename.replace('\\', '/'))
+                if path.is_absolute() or '..' in path.parts or (item.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise ValueError('The ZIP contains an unsafe path or symbolic link.')
+            archive.extractall(root)
+        main = (root / main_path).resolve()
+        if not main.is_relative_to(root) or not main.is_file() or main.suffix.lower() != '.tex':
+            raise ValueError('Select a main .tex file from the ZIP.')
+
+        # Render SVGs ourselves, so the compiler need not run shell commands.
+        # All edits and generated figures stay in this temporary project copy.
+        svg_cache, notes = {}, []
+        svg_output_dir = Path(tempfile.mkdtemp(prefix='_pdf_svg_', dir=root))
+        pattern = re.compile(r'\\includesvg\*?\s*(\[[^\]]*\])?\s*\{([^{}]+)\}')
+        for tex in root.rglob('*.tex'):
+            source = tex.read_text(encoding='utf-8', errors='replace')
+            visible = re.sub(r'(?<!\\)%[^\n]*', lambda m: ' ' * len(m.group()), source)
+            protected = [m.span() for m in re.finditer(r'\\begin\s*\{(verbatim\*?|lstlisting|minted)\}.*?\\end\s*\{\1\}', visible, re.DOTALL)]
+            protected += [m.span() for m in re.finditer(r'\\verb\*?(?P<d>[^A-Za-z\s])[^\n]*?(?P=d)', visible)]
+            changes = []
+            for match in pattern.finditer(visible):
+                if any(a <= match.start() < b for a, b in protected):
+                    continue
+                options, name = match.groups()
+                name = name.strip()
+                if not name or '\\' in name or Path(name).is_absolute():
+                    notes.append(f'{tex.relative_to(root)}: could not pre-render SVG reference {name!r}; check the compiler log.')
+                    continue
+                svg_name = name if name.lower().endswith('.svg') else name + '.svg'
+                candidates = [(directory / svg_name).resolve() for directory in (main.parent, tex.parent, root)]
+                svg = next((p for p in candidates if p.is_relative_to(root) and p.is_file()), None)
+                if svg is None:
+                    notes.append(f'{tex.relative_to(root)}: SVG figure not found: {name}.')
+                    continue
+                if svg not in svg_cache:
+                    inkscape = shutil.which('inkscape')
+                    if not inkscape:
+                        raise ValueError('SVG figures require Inkscape on the server.')
+                    target = svg_output_dir / f'figure_{len(svg_cache) + 1}.pdf'
+                    try:
+                        result = subprocess.run([inkscape, str(svg), '--export-type=pdf', '--export-filename=' + str(target)], capture_output=True, text=True, timeout=120)
+                    except subprocess.TimeoutExpired as exc:
+                        raise ValueError(f'SVG rendering timed out: {svg.relative_to(root)}') from exc
+                    if result.returncode or not target.is_file() or target.stat().st_size == 0:
+                        raise ValueError(f'Could not render SVG {svg.relative_to(root)}: ' + (result.stderr or result.stdout or 'No PDF was created.')[-1000:])
+                    svg_cache[svg] = target
+                # Width, height and aspect ratio are common to svg and graphicx.
+                kept = []
+                for option in (options or '')[1:-1].split(','):
+                    option = option.strip()
+                    if re.match(r'^(?:width|height|keepaspectratio)\s*(?:=|$)', option):
+                        kept.append(option)
+                    elif option and option != 'inkscapelatex=false':
+                        notes.append(f'{tex.relative_to(root)}: SVG option {option!r} was not applied to {name}; review the PDF.')
+                option_text = '[' + ','.join(kept) + ']' if kept else ''
+                changes.append((match.start(), match.end(), r'\includegraphics' + option_text + '{' + str(svg_cache[svg]) + '}'))
+            for start, end, replacement in reversed(changes):
+                source = source[:start] + replacement + source[end:]
+            if changes:
+                tex.write_text(source, encoding='utf-8')
+        if svg_cache:
+            notes.append(f'Rendered {len(svg_cache)} SVG figure(s) to PDF for compilation. SVG text is rendered by Inkscape; review it against Overleaf.')
+
+        # Ignore uploaded build artifacts: a ZIP can contain stale PDFs or logs.
+        output_dir = Path(tempfile.mkdtemp(prefix='_latex_output_', dir=root))
+        cmd = [latexmk, '-norc', engines[engine], '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', '-no-shell-escape', '-outdir=' + str(output_dir), './' + main.name]
+        try:
+            result = subprocess.run(cmd, cwd=main.parent, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout or b''
+            stderr = exc.stderr or b''
+            if isinstance(stdout, bytes): stdout = stdout.decode('utf-8', errors='replace')
+            if isinstance(stderr, bytes): stderr = stderr.decode('utf-8', errors='replace')
+            return None, '\n'.join(notes), 'Compilation timed out after 300 seconds.\n' + stdout + '\n' + stderr
+        transcript = result.stdout + '\n' + result.stderr
+        pdf = output_dir / (main.stem + '.pdf')
+        if result.returncode or not pdf.is_file():
+            return None, '\n'.join(notes), transcript
+        return pdf.read_bytes(), '\n'.join(notes), transcript
+
+
 st.set_page_config(page_title='LaTeX to Word', page_icon='📄', layout='centered')
 st.title('Document converter')
-mode = st.radio('Choose a conversion', ['LaTeX → Word', 'Word → LaTeX + PDF'], horizontal=True)
+mode = st.radio('Choose a conversion', ['LaTeX → Word', 'Word → LaTeX + PDF', 'Compile Overleaf ZIP → PDF'], horizontal=True)
 if mode == 'LaTeX → Word':
     st.title('LaTeX to Word')
     st.write('Convert a LaTeX manuscript into an editable Word document.')
@@ -922,6 +1020,45 @@ if mode == 'LaTeX → Word':
     st.divider()
     st.caption('Supported equations are converted to editable Word equations. Custom commands, complex tables, figures, citations and formatting may require manual correction. Review the output before use.')
     st.caption('Files are processed on the machine hosting the app and temporary files are removed after conversion. Only use trusted input; this app is not hardened for untrusted public uploads.')
+elif mode == 'Compile Overleaf ZIP → PDF':
+    st.subheader('Compile an Overleaf project to PDF')
+    st.write('Upload a ZIP downloaded from Overleaf, then select its main LaTeX file and compiler.')
+    st.caption('Compilation runs on this server, not on Overleaf. Projects that require shell escape or unavailable LaTeX packages may need changes.')
+    project_zip = st.file_uploader('Choose an Overleaf project ZIP', type=['zip'], key='compile_zip')
+    main_file = None
+    if project_zip:
+        try:
+            with zipfile.ZipFile(io.BytesIO(project_zip.getvalue())) as archive:
+                tex_files = sorted(n for n in archive.namelist() if n.lower().endswith('.tex') and not n.startswith('__MACOSX/'))
+            if tex_files:
+                defaults = [i for i, n in enumerate(tex_files) if Path(n).name.lower() in ('main.tex', 'thesis.tex')]
+                main_file = st.selectbox('Main LaTeX file', tex_files, index=defaults[0] if defaults else 0, key='compile_main')
+            else:
+                st.error('The ZIP does not contain a .tex file.')
+        except zipfile.BadZipFile:
+            st.error('The ZIP file is invalid.')
+    compiler = st.selectbox('Compiler', ['pdfLaTeX', 'XeLaTeX', 'LuaLaTeX'], help='Choose the compiler selected in your Overleaf project settings.')
+    if st.button('Compile PDF', type='primary', disabled=not main_file):
+        st.session_state.pop('latex_compile_result', None)
+        try:
+            with st.spinner('Compiling your LaTeX project...'):
+                result = compile_overleaf_zip(project_zip.getvalue(), main_file, compiler)
+            project_digest = hashlib.sha256(project_zip.getvalue()).hexdigest()
+            st.session_state['latex_compile_result'] = (project_digest, main_file, compiler, result)
+        except (ValueError, zipfile.BadZipFile, OSError) as exc:
+            st.error(str(exc) or 'The project could not be compiled.')
+    compiled = st.session_state.get('latex_compile_result')
+    if compiled and project_zip and compiled[0] == hashlib.sha256(project_zip.getvalue()).hexdigest() and compiled[1] == main_file and compiled[2] == compiler:
+        _, selected, _, (pdf, notes, transcript) = compiled
+        if pdf:
+            st.success('PDF compiled successfully.')
+            st.download_button('Download PDF', data=pdf, file_name=Path(selected).stem + '.pdf', mime='application/pdf')
+        else:
+            st.error('PDF compilation failed. Review the compiler log below.')
+        if notes:
+            with st.expander('Compilation notes', expanded=True): st.text(notes)
+        with st.expander('Compiler log', expanded=not bool(pdf)): st.code(transcript[-30000:])
+        st.download_button('Download full compiler log', data=transcript, file_name='latex_compilation.log', mime='text/plain')
 else:
     st.subheader('Word to LaTeX and PDF')
     st.write('Upload a Word document to generate a LaTeX project and a PDF. Figures are included in the project ZIP.')

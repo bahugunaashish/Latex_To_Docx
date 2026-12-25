@@ -1,7 +1,11 @@
 pandoc
+latexmk
+biber
 librsvg2-bin
 texlive-xetex
+texlive-luatex
 texlive-latex-extra
 texlive-fonts-recommended
 lmodern
 inkscape
+
