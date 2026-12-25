@@ -391,6 +391,68 @@ def normalize_legacy_math_roman(source, filename):
     return source, notes
 
 
+def prepare_svg_figures(source, tex_file, main_dir, root, cache):
+    """Resolve SVG commands in the temporary project and render them for Word."""
+    pattern = re.compile(r'\\(includesvg|includegraphics)\*?\s*(\[[^\]]*\])?\s*\{([^{}]+)\}')
+    visible = re.sub(r'(?<!\\)%[^\n]*', lambda m: ' ' * len(m.group()), source)
+    # Do not interpret examples as figures.
+    protected = [m.span() for m in re.finditer(r'\\begin\s*\{(verbatim\*?|lstlisting|minted)\}.*?\\end\s*\{\1\}', visible, re.DOTALL)]
+    protected += [m.span() for m in re.finditer(r'\\verb\*?(?P<d>[^A-Za-z\s])[^\n]*?(?P=d)', visible)]
+    changes, notes = [], []
+    for match in pattern.finditer(visible):
+        if any(a <= match.start() < b for a, b in protected):
+            continue
+        command, options, name = match.groups()
+        name = name.strip()
+        if '\\' in name or not name or Path(name).is_absolute():
+            continue
+        # Preserve normal includegraphics handling; only process an explicitly
+        # named SVG or an extensionless path when no normal image exists.
+        if command == 'includegraphics' and Path(name).suffix.lower() not in ('', '.svg'):
+            continue
+        dirs = list(dict.fromkeys([main_dir, tex_file.parent, root]))
+        if command == 'includegraphics' and not Path(name).suffix:
+            if any((d / (name + ext)).is_file() for d in dirs for ext in ('.png', '.jpg', '.jpeg', '.pdf', '.eps')):
+                continue
+        svg_name = name if name.lower().endswith('.svg') else name + '.svg'
+        candidates = [(d / svg_name).resolve() for d in dirs]
+        svg = next((p for p in candidates if p.is_relative_to(root) and p.is_file()), None)
+        if svg is None:
+            if command == 'includesvg' or name.lower().endswith('.svg'):
+                notes.append(f'{tex_file.relative_to(root)}: SVG figure not found: {name}')
+            continue
+        if svg not in cache:
+            inkscape = shutil.which('inkscape')
+            if not inkscape:
+                raise ValueError('SVG figures require Inkscape on the server. Install Inkscape and restart the app.')
+            output_dir = root / '_word_svg_rendered'
+            output_dir.mkdir(exist_ok=True)
+            target = output_dir / f'figure_{len(cache) + 1}.png'
+            try:
+                result = subprocess.run([inkscape, str(svg), '--export-type=png', '--export-dpi=300', '--export-filename=' + str(target)], capture_output=True, text=True, timeout=120)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f'SVG rendering timed out: {svg.relative_to(root)}') from exc
+            if result.returncode or not target.is_file() or target.stat().st_size == 0:
+                raise ValueError(f'Could not render SVG {svg.relative_to(root)}: ' + (result.stderr or result.stdout or 'No PNG was created.').strip()[-1000:])
+            cache[svg] = target
+        # SVG-package-only options are not graphicx options. Keep common sizing
+        # settings and report anything that needs review.
+        kept = []
+        if options:
+            for option in options[1:-1].split(','):
+                option = option.strip()
+                if re.match(r'^(?:width|height|keepaspectratio)\s*(?:=|$)', option):
+                    kept.append(option)
+                elif option:
+                    notes.append(f'{tex_file.relative_to(root)}: SVG option {option!r} was not applied to {name}; check the Word figure.')
+        option_text = '[' + ','.join(kept) + ']' if kept else ''
+        image_path = cache[svg].relative_to(root).as_posix()
+        changes.append((match.start(), match.end(), r'\includegraphics' + option_text + '{' + str(root / image_path) + '}'))
+    for start, end, replacement in reversed(changes):
+        source = source[:start] + replacement + source[end:]
+    return source, notes
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -435,8 +497,11 @@ def convert(name, data, main_path='', citeproc=True):
         # Pandoc otherwise loses the distinction between equation and equation*.
         counter = [0]
         conversion_notes = []
+        svg_cache = {}
         for tex_file in root.rglob('*.tex'):
             tex_source = tex_file.read_text(encoding='utf-8', errors='replace')
+            tex_source, svg_notes = prepare_svg_figures(tex_source, tex_file, main.parent, root, svg_cache)
+            conversion_notes.extend(svg_notes)
             tex_source, malformed_notes = preserve_malformed_citations(tex_source, tex_file.relative_to(root))
             conversion_notes.extend(malformed_notes)
             uncommented = re.sub(r'(?<!\\)%[^\n]*', '', tex_source)
@@ -465,7 +530,7 @@ def convert(name, data, main_path='', citeproc=True):
         except subprocess.TimeoutExpired as exc:
             raise ValueError('Conversion timed out after 90 seconds.') from exc
         if result.returncode:
-            raise ValueError('Conversion failed: ' + (result.stderr.strip() or 'Check the LaTeX source.')[:3000])
+            raise ValueError('Conversion failed. Last Pandoc diagnostics:\n' + (result.stderr.strip() or 'Check the LaTeX source.')[-6000:])
         if re.search(r'Could not load include file', result.stderr, re.IGNORECASE):
             raise ValueError('A referenced section file is missing. Upload the complete LaTeX project as a ZIP, including all files used by input and include. Pandoc reported: ' + result.stderr.strip()[:2000])
         converted = output.read_bytes()
@@ -837,6 +902,7 @@ else:
         if warnings:
             with st.expander('Conversion notes'): st.code(warnings)
     st.caption('Complex Word layouts, equations, citations, tracked changes, and fields may need manual editing. Check the LaTeX and PDF against your original document. Files are processed on the hosting server.')
+
 
 
 
