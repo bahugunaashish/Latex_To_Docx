@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -500,6 +501,78 @@ def prepare_svg_figures(source, tex_file, main_dir, root, cache):
     return source, notes
 
 
+def recover_pandoc_compressed_figures(cmd, main, root, svg_cache):
+    """Retry a zlib failure, preserving available figures whenever possible."""
+    pattern = re.compile(r'\\(?:includegraphics|includesvg)\*?\s*(?:\[[^\]]*\])?\s*\{([^{}]+)\}')
+    originals, occurrences = {}, []
+    for tex in root.rglob('*.tex'):
+        source = tex.read_text(encoding='utf-8', errors='replace')
+        originals[tex] = source
+        visible = re.sub(r'(?<!\\)%[^\n]*', lambda m: ' ' * len(m.group()), source)
+        protected = [m.span() for m in re.finditer(r'\\begin\s*\{(verbatim\*?|lstlisting|minted)\}.*?\\end\s*\{\1\}', visible, re.DOTALL)]
+        protected += [m.span() for m in re.finditer(r'\\verb\*?(?P<d>[^A-Za-z\s])[^\n]*?(?P=d)', visible)]
+        for match in pattern.finditer(visible):
+            if not any(a <= match.start() < b for a, b in protected):
+                occurrences.append((tex, match.start(), match.end(), match.group(1).strip()))
+    if not occurrences:
+        return None, []
+    sources = {str(p): str(svg.relative_to(root)) for svg, p in svg_cache.items()}
+    def display(name):
+        if name in sources:
+            return sources[name]
+        path = Path(name)
+        if path.is_absolute() and path.is_relative_to(root):
+            return str(path.relative_to(root))
+        return name
+    def write_subset(omitted):
+        for tex, source in originals.items():
+            changes = [(start, end) for f, start, end, name in occurrences if f == tex and name in omitted]
+            for start, end in reversed(changes):
+                source = source[:start] + r'\textbf{[Figure unavailable; see conversion notes]}' + source[end:]
+            tex.write_text(source, encoding='utf-8')
+    def rerun():
+        try:
+            return subprocess.run(cmd, cwd=main.parent, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return None
+    # Run a small independent Pandoc conversion for each image. This avoids
+    # discarding figures that do not cause the compressed-data failure.
+    names = list(dict.fromkeys(name for _, _, _, name in occurrences))
+    broken = set()
+    if len(names) <= 100:
+        probe = root / '_image_probe.docx'
+        deadline = time.monotonic() + 25
+        for name in names:
+            if time.monotonic() >= deadline:
+                break
+            if not name or '\\' in name or '{' in name or '}' in name:
+                continue
+            latex = r'\documentclass{article}' + '\n' + r'\usepackage{graphicx}' + '\n' + r'\begin{document}' + '\n' + r'\includegraphics{' + name + '}' + '\n' + r'\end{document}'
+            try:
+                check = subprocess.run([cmd[0], '-f', 'latex', '-t', 'docx', '-o', str(probe), '--resource-path', f'{main.parent}:{root}'], input=latex, cwd=main.parent, capture_output=True, text=True, timeout=8)
+            except subprocess.TimeoutExpired:
+                continue
+            if check.returncode and 'Codec.Compression.Zlib' in check.stderr:
+                broken.add(name)
+    if broken:
+        write_subset(broken)
+        result = rerun()
+        if result and result.returncode == 0:
+            notes = ['Pandoc could not decode compressed figure data. Visible placeholders were inserted for these figures:']
+            return result, notes + [display(name) for name in names if name in broken]
+    # Some Pandoc failures only appear with the complete document, so a probe
+    # may not identify the responsible figure. Preserve text and captions, and
+    # clearly report that all figure references were replaced in this retry.
+    write_subset(set(names))
+    result = rerun()
+    if result and result.returncode == 0:
+        notes = ['Pandoc reported a compressed-data error and the affected figure could not be isolated. All figure references were replaced with visible placeholders; restore figures in Word or correct the project and retry.']
+        return result, notes + [display(name) for name in names]
+    for tex, source in originals.items():
+        tex.write_text(source, encoding='utf-8')
+    return None, []
+
+
 def convert(name, data, main_path='', citeproc=True):
     if len(data) > MAX_UPLOAD:
         raise ValueError('The upload must be no larger than 50 MB.')
@@ -578,6 +651,11 @@ def convert(name, data, main_path='', citeproc=True):
             result = subprocess.run(cmd, cwd=main.parent, capture_output=True, text=True, timeout=90)
         except subprocess.TimeoutExpired as exc:
             raise ValueError('Conversion timed out after 90 seconds.') from exc
+        if result.returncode and 'Codec.Compression.Zlib' in result.stderr:
+            recovered, recovery_notes = recover_pandoc_compressed_figures(cmd, main, root, svg_cache)
+            if recovered:
+                result = recovered
+                conversion_notes.extend(recovery_notes)
         if result.returncode:
             raise ValueError('Conversion failed. Last Pandoc diagnostics:\n' + (result.stderr.strip() or 'Check the LaTeX source.')[-6000:])
         if re.search(r'Could not load include file', result.stderr, re.IGNORECASE):
