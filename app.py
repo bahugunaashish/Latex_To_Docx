@@ -391,6 +391,52 @@ def normalize_legacy_math_roman(source, filename):
     return source, notes
 
 
+def replace_missing_figures(source, tex_file, main_dir, root):
+    """Mark missing literal image paths with a visible Word figure placeholder."""
+    pattern = re.compile(r'\\(includesvg|includegraphics)\*?\s*(\[[^\]]*\])?\s*\{([^{}]+)\}')
+    visible = re.sub(r'(?<!\\)%[^\n]*', lambda m: ' ' * len(m.group()), source)
+    protected = [m.span() for m in re.finditer(r'\\begin\s*\{(verbatim\*?|lstlisting|minted)\}.*?\\end\s*\{\1\}', visible, re.DOTALL)]
+    protected += [m.span() for m in re.finditer(r'\\verb\*?(?P<d>[^A-Za-z\s])[^\n]*?(?P=d)', visible)]
+    changes, notes = [], []
+    dirs = list(dict.fromkeys([main_dir, tex_file.parent, root]))
+    for match in pattern.finditer(visible):
+        if any(a <= match.start() < b for a, b in protected):
+            continue
+        command, options, name = match.groups()
+        name = name.strip()
+        # Macros and URLs cannot safely be resolved by this literal path check.
+        if not name or '\\' in name or '://' in name:
+            continue
+        if Path(name).suffix:
+            names = [name]
+        elif command == 'includesvg':
+            names = [name + '.svg']
+        else:
+            names = [name + ext for ext in ('.png', '.jpg', '.jpeg', '.pdf', '.eps', '.svg')]
+        candidates = [(directory / candidate).resolve() for directory in dirs for candidate in names]
+        if any(p.is_relative_to(root) and p.is_file() for p in candidates):
+            continue
+        placeholder = root / '_word_missing_figure.png'
+        if not placeholder.exists():
+            inkscape = shutil.which('inkscape')
+            if not inkscape:
+                raise ValueError('Missing-figure placeholders require Inkscape on the server.')
+            svg = root / '_word_missing_figure.svg'
+            svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="900" height="360" viewBox="0 0 900 360"><rect x="4" y="4" width="892" height="352" fill="#f5f5f5" stroke="#777" stroke-width="4"/><text x="450" y="180" text-anchor="middle" dominant-baseline="middle" font-family="sans-serif" font-size="36" fill="#333">Figure unavailable - see conversion notes</text></svg>', encoding='utf-8')
+            result = subprocess.run([inkscape, str(svg), '--export-filename=' + str(placeholder)], capture_output=True, text=True, timeout=30)
+            if result.returncode or not placeholder.is_file():
+                raise ValueError('Could not create a missing-figure placeholder: ' + (result.stderr or result.stdout)[-1000:])
+        # Common graphicx sizes work for both commands; do not pass SVG-only options.
+        kept = [x.strip() for x in (options or '')[1:-1].split(',') if re.match(r'^\s*(?:width|height|keepaspectratio)\s*(?:=|$)', x)]
+        option_text = '[' + ','.join(kept) + ']' if kept else ''
+        changes.append((match.start(), match.end(), r'\includegraphics' + option_text + '{' + str(placeholder) + '}'))
+        line = source.count('\n', 0, match.start()) + 1
+        notes.append(f'{tex_file.relative_to(root)}, line {line}: figure not found: {name}. A placeholder was inserted; check the file path and name.')
+    for start, end, replacement in reversed(changes):
+        source = source[:start] + replacement + source[end:]
+    return source, notes
+
+
 def prepare_svg_figures(source, tex_file, main_dir, root, cache):
     """Resolve SVG commands in the temporary project and render them for Word."""
     pattern = re.compile(r'\\(includesvg|includegraphics)\*?\s*(\[[^\]]*\])?\s*\{([^{}]+)\}')
@@ -500,6 +546,8 @@ def convert(name, data, main_path='', citeproc=True):
         svg_cache = {}
         for tex_file in root.rglob('*.tex'):
             tex_source = tex_file.read_text(encoding='utf-8', errors='replace')
+            tex_source, missing_notes = replace_missing_figures(tex_source, tex_file, main.parent, root)
+            conversion_notes.extend(missing_notes)
             tex_source, svg_notes = prepare_svg_figures(tex_source, tex_file, main.parent, root, svg_cache)
             conversion_notes.extend(svg_notes)
             tex_source, malformed_notes = preserve_malformed_citations(tex_source, tex_file.relative_to(root))
